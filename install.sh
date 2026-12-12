@@ -19,6 +19,12 @@ MIN_UNUSED="${MIN_UNUSED:-8}"
 MUX_CONNS="${MUX_CONNS:-}"
 TRANSPORT="${TRANSPORT:-mux}"
 WORKERS="${WORKERS:-0}"
+# Optional transport parameters (persisted in tunnel.env).
+STRIPE_CONNS="${STRIPE_CONNS:-8}"
+PROTO_SECRET="${PROTO_SECRET:-}"
+REALITY_SNI="${REALITY_SNI:-www.microsoft.com}"
+REALITY_PORT="${REALITY_PORT:-443}"
+QUIC_SNI="${QUIC_SNI:-quic.waterwall.local}"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
@@ -226,38 +232,77 @@ compute_mux_conns() {
   fi
 }
 
-# Populates global arrays TUNNEL_TCP_PORTS and TUNNEL_UDP_PORTS (and TUNNEL_UDP_PROTO)
-# based on global PORTS, BASE, UDP, MODE, TRANSPORT.
+# Populates global arrays:
+#   TUNNEL_TCP_PORTS / TUNNEL_UDP_PORTS / TUNNEL_UDP_PROTO (logical user TCP/UDP tunnel ports)
+#   TUNNEL_CARRIER_TCP / TUNNEL_CARRIER_UDP (actual L4 listener sockets needed for firewall & overlap checks)
 compute_tunnel_ports() {
   local base=${1:-$BASE} udp=${2:-$UDP} mode=${3:-$MODE} transport=${4:-$TRANSPORT}
-  local p i=0 need_tcp_consolidated=0 need_udp_consolidated=0
+  local p i=0 low_idx=0 tp utp hd_dn hd_udp_dn
+  local need_tcp_consolidated=0 need_udp_consolidated=0
   TUNNEL_TCP_PORTS=()
   TUNNEL_UDP_PORTS=()
+  TUNNEL_CARRIER_TCP=()
+  TUNNEL_CARRIER_UDP=()
   TUNNEL_UDP_PROTO=$( [[ $mode == reverse ]] && echo tcp || echo udp )
+
+  _add_carrier_l4() { # proto_port secondary_udp_port transport
+    local p_main=$1 p_dn=$2 tr=$3
+    case "$tr" in
+      kcp|kcp-fec|quic)
+        TUNNEL_CARRIER_UDP+=("$p_main")
+        ;;
+      halfduplex)
+        TUNNEL_CARRIER_TCP+=("$p_main")
+        TUNNEL_CARRIER_UDP+=("$p_dn")
+        ;;
+      *)
+        TUNNEL_CARRIER_TCP+=("$p_main")
+        ;;
+    esac
+  }
 
   for p in "${PORTS[@]}"; do
     i=$((i + 1))
     if [[ $transport == raw ]] || (( p < 10 )); then
-      TUNNEL_TCP_PORTS+=("$((base + i))")
+      tp=$((base + i))
+      TUNNEL_TCP_PORTS+=("$tp")
+      if [[ $transport == raw ]]; then
+        _add_carrier_l4 "$tp" 0 "raw"
+      else
+        low_idx=$((low_idx + 1))
+        hd_dn=$((base + 450 + low_idx))
+        _add_carrier_l4 "$tp" "$hd_dn" "$transport"
+      fi
     else
       need_tcp_consolidated=1
     fi
+
     if [[ $udp == 1 ]]; then
       if [[ $mode == reverse && $transport != raw && $p -ge 10 ]]; then
         need_udp_consolidated=1
       elif [[ $mode == reverse ]]; then
-        TUNNEL_UDP_PORTS+=("$((base + 500 + i))")
+        utp=$((base + 500 + i))
+        TUNNEL_UDP_PORTS+=("$utp")
+        if [[ $transport == raw ]]; then
+          _add_carrier_l4 "$utp" 0 "raw"
+        else
+          hd_udp_dn=$((base + 950 + low_idx))
+          _add_carrier_l4 "$utp" "$hd_udp_dn" "$transport"
+        fi
       else
         TUNNEL_UDP_PORTS+=("$((base + i))")
+        TUNNEL_CARRIER_UDP+=("$((base + i))")
       fi
     fi
   done
 
   if (( need_tcp_consolidated )); then
     TUNNEL_TCP_PORTS=("$base" "${TUNNEL_TCP_PORTS[@]}")
+    _add_carrier_l4 "$base" "$((base + 450))" "$transport"
   fi
   if (( need_udp_consolidated )); then
     TUNNEL_UDP_PORTS=("$((base + 500))" "${TUNNEL_UDP_PORTS[@]}")
+    _add_carrier_l4 "$((base + 500))" "$((base + 950))" "$transport"
   fi
 }
 
@@ -265,7 +310,7 @@ tunnel_port_overlaps_user_ports() {
   local base=$1 udp=$2 mode=$3 transport=$4
   compute_tunnel_ports "$base" "$udp" "$mode" "$transport"
   local tp up
-  for tp in "${TUNNEL_TCP_PORTS[@]}" "${TUNNEL_UDP_PORTS[@]}"; do
+  for tp in "${TUNNEL_CARRIER_TCP[@]}" "${TUNNEL_CARRIER_UDP[@]}" "${TUNNEL_TCP_PORTS[@]}" "${TUNNEL_UDP_PORTS[@]}"; do
     for up in "${PORTS[@]}"; do
       if (( tp == up )); then
         return 0
@@ -407,8 +452,73 @@ json_port_expr() {
 
 cidr_of() { [[ $1 == *:* ]] && echo "$1/128" || echo "$1/32"; }
 
+json_escape() {
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/}
+  s=${s//$'\r'/}
+  printf '%s' "$s"
+}
+
+transport_uses_mux() {
+  case "${1:-$TRANSPORT}" in
+    raw|preconnect) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+transport_uses_udp_carrier() {
+  case "${1:-$TRANSPORT}" in
+    kcp|kcp-fec|quic) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+transport_label() {
+  case "${1:-$TRANSPORT}" in
+    mux)        echo "Mux (TCP)" ;;
+    preconnect) echo "PreConnect / Fast-Pool (TCP)" ;;
+    raw)        echo "Raw (1:1 plain TCP)" ;;
+    kcp)        echo "KCP (UDP + Mux)" ;;
+    kcp-fec)    echo "KCP + FEC (UDP + Mux)" ;;
+    stripe)     echo "ConnectionStripe (${STRIPE_CONNS:-8}x TCP + Mux)" ;;
+    halfduplex) echo "HalfDuplex (TCP upload + KCP download + Mux)" ;;
+    bgp4)       echo "BGP4 (TCP camouflage + Mux)" ;;
+    encryption) echo "Encryption (ChaCha20-Poly1305 TCP + Mux)" ;;
+    reality)    echo "Reality v2 (TLS 1.3 camouflage + Mux)" ;;
+    quic)       echo "QUIC v1 (TLS 1.3 UDP + Mux)" ;;
+    *)          echo "${1:-unknown}" ;;
+  esac
+}
+
+transport_index() {
+  case "${1:-$TRANSPORT}" in
+    mux)        echo 1 ;;
+    preconnect) echo 2 ;;
+    raw)        echo 3 ;;
+    kcp)        echo 4 ;;
+    kcp-fec)    echo 5 ;;
+    stripe)     echo 6 ;;
+    halfduplex) echo 7 ;;
+    bgp4)       echo 8 ;;
+    encryption) echo 9 ;;
+    reality)    echo 10 ;;
+    quic)       echo 11 ;;
+    *)          echo 1 ;;
+  esac
+}
+
 write_core_json() {
-  local files=("$@") list="" f
+  local transport_mode="mux"
+  if [[ ${1:-} == "--transport" ]]; then
+    transport_mode=$2
+    shift 2
+  else
+    transport_mode=${TRANSPORT:-mux}
+  fi
+  local files=("$@") list="" f splice_val=true
+  [[ $transport_mode == halfduplex ]] && splice_val=false
   for f in "${files[@]}"; do list+="\"$f\","; done
   list=${list%,}
   cat > "$WW_DIR/core.json" <<EOF
@@ -425,7 +535,7 @@ write_core_json() {
     "workers": ${WORKERS:-0},
     "ram-profile": "server",
     "mtu": 1500,
-    "splice": true,
+    "splice": $splice_val,
     "tcp-tune": true,
     "try-enabling-bbr": true,
     "libs-path": "libs/"
@@ -450,9 +560,191 @@ mux_client_node_json() { # node_name next_node per_worker
 EOF
 }
 
-# --- Consolidated / Mux / PreConnect TCP configs -----------------------
-cfg_rev_server_tcp_smart() { # tag tunnel_port peer_ip use_mux use_header ports...
-  local tag=$1 t=$2 peer=$3 use_mux=$4 use_hdr=$5; shift 5
+# Emits responder-side carrier node(s) ending WITHOUT a trailing comma.
+# Next target receiving reconstructed byte stream is $target_node.
+responder_carrier_nodes() { # t udn wl transport target_node
+  local t=$1 udn=$2 wl=$3 tr=$4 target=$5
+  local sec_esc sni_esc cert_esc key_esc stripe_max
+  sec_esc=$(json_escape "${PROTO_SECRET:-ww_default_secret_key1}")
+  sni_esc=$(json_escape "${REALITY_SNI:-www.microsoft.com}")
+  cert_esc=$(json_escape "$WW_DIR/certs/quic.crt")
+  key_esc=$(json_escape "$WW_DIR/certs/quic.key")
+  stripe_max=$(( ${STRIPE_CONNS:-8} > 16 ? ${STRIPE_CONNS:-8} : 16 ))
+  (( stripe_max > 32 )) && stripe_max=32
+
+  case "$tr" in
+    kcp)
+      cat <<EOF
+    { "name": "kcp_s", "type": "KcpServer",
+      "settings": { "fec": false, "kcp-nodelay": true, "kcp-interval-ms": 10, "kcp-resend": 2, "kcp-no-congestion-control": true, "send-mtu": 1400 }, "next": "$target" },
+    { "name": "peer_in", "type": "UdpListener",
+      "settings": { "address": "$LISTEN_ADDR", "port": $t$wl }, "next": "kcp_s" }
+EOF
+      ;;
+    kcp-fec)
+      cat <<EOF
+    { "name": "kcp_s", "type": "KcpServer",
+      "settings": { "fec": true, "fec-data-shards": 10, "fec-parity-shards": 3, "kcp-nodelay": true, "kcp-interval-ms": 10, "kcp-resend": 2, "kcp-no-congestion-control": true, "send-mtu": 1400 }, "next": "$target" },
+    { "name": "peer_in", "type": "UdpListener",
+      "settings": { "address": "$LISTEN_ADDR", "port": $t$wl }, "next": "kcp_s" }
+EOF
+      ;;
+    stripe)
+      cat <<EOF
+    { "name": "stripe_s", "type": "ConnectionStripeServer",
+      "settings": { "max-connections": $stripe_max }, "next": "$target" },
+    { "name": "peer_in", "type": "TcpListener",
+      "settings": { "address": "$LISTEN_ADDR", "port": $t, "nodelay": true$wl }, "next": "stripe_s" }
+EOF
+      ;;
+    halfduplex)
+      cat <<EOF
+    { "name": "hd_s_up", "type": "HalfDuplexServer",
+      "settings": {}, "next": "$target" },
+    { "name": "peer_in_up", "type": "TcpListener",
+      "settings": { "address": "$LISTEN_ADDR", "port": $t, "nodelay": true$wl }, "next": "hd_s_up" },
+    { "name": "hd_s_dn", "type": "HalfDuplexServer",
+      "settings": { "pair": "hd_s_up" } },
+    { "name": "kcp_s_dn", "type": "KcpServer",
+      "settings": { "fec": false, "kcp-nodelay": true, "kcp-interval-ms": 10, "kcp-resend": 2, "kcp-no-congestion-control": true, "send-mtu": 1400 }, "next": "hd_s_dn" },
+    { "name": "peer_in_dn", "type": "UdpListener",
+      "settings": { "address": "$LISTEN_ADDR", "port": $udn$wl }, "next": "kcp_s_dn" }
+EOF
+      ;;
+    bgp4)
+      cat <<EOF
+    { "name": "bgp_s", "type": "Bgp4Server",
+      "settings": {}, "next": "$target" },
+    { "name": "peer_in", "type": "TcpListener",
+      "settings": { "address": "$LISTEN_ADDR", "port": $t, "nodelay": true$wl }, "next": "bgp_s" }
+EOF
+      ;;
+    encryption)
+      cat <<EOF
+    { "name": "enc_s", "type": "EncryptionServer",
+      "settings": { "algorithm": "chacha20-poly1305", "password": "$sec_esc", "salt": "ww-tunnel", "kdf-iterations": 20000 }, "next": "$target" },
+    { "name": "peer_in", "type": "TcpListener",
+      "settings": { "address": "$LISTEN_ADDR", "port": $t, "nodelay": true$wl }, "next": "enc_s" }
+EOF
+      ;;
+    reality)
+      cat <<EOF
+    { "name": "visitor_site", "type": "TcpConnector",
+      "settings": { "nodelay": true, "address": "$sni_esc", "port": ${REALITY_PORT:-443} } },
+    { "name": "reality_s", "type": "RealityServer",
+      "settings": { "destination": "visitor_site", "password": "$sec_esc", "algorithm": "chacha20-poly1305", "sniffing-attempts": 8 }, "next": "$target" },
+    { "name": "peer_in", "type": "TcpListener",
+      "settings": { "address": "$LISTEN_ADDR", "port": $t, "nodelay": true$wl }, "next": "reality_s" }
+EOF
+      ;;
+    quic)
+      cat <<EOF
+    { "name": "quic_s", "type": "QuicServer",
+      "settings": { "cert-file": "$cert_esc", "key-file": "$key_esc", "protocol": "h3" }, "next": "$target" },
+    { "name": "peer_in", "type": "UdpListener",
+      "settings": { "address": "$LISTEN_ADDR", "port": $t$wl }, "next": "quic_s" }
+EOF
+      ;;
+    *)
+      cat <<EOF
+    { "name": "peer_in", "type": "TcpListener",
+      "settings": { "address": "$LISTEN_ADDR", "port": $t, "nodelay": true$wl }, "next": "$target" }
+EOF
+      ;;
+  esac
+}
+
+# Emits initiator-side carrier node(s) ending WITHOUT a trailing comma.
+# Entry node name is always "peer_tx".
+initiator_carrier_nodes() { # peer_ip t udn transport
+  local peer=$1 t=$2 udn=$3 tr=$4
+  local sec_esc sni_esc quic_sni_esc sc
+  sec_esc=$(json_escape "${PROTO_SECRET:-ww_default_secret_key1}")
+  sni_esc=$(json_escape "${REALITY_SNI:-www.microsoft.com}")
+  quic_sni_esc=$(json_escape "${QUIC_SNI:-quic.waterwall.local}")
+  sc=${STRIPE_CONNS:-8}
+
+  case "$tr" in
+    kcp)
+      cat <<EOF
+    { "name": "peer_tx", "type": "KcpClient",
+      "settings": { "fec": false, "kcp-nodelay": true, "kcp-interval-ms": 10, "kcp-resend": 2, "kcp-no-congestion-control": true, "send-mtu": 1400 }, "next": "peer_sock" },
+    { "name": "peer_sock", "type": "UdpConnector",
+      "settings": { "address": "$peer", "port": $t } }
+EOF
+      ;;
+    kcp-fec)
+      cat <<EOF
+    { "name": "peer_tx", "type": "KcpClient",
+      "settings": { "fec": true, "fec-data-shards": 10, "fec-parity-shards": 3, "kcp-nodelay": true, "kcp-interval-ms": 10, "kcp-resend": 2, "kcp-no-congestion-control": true, "send-mtu": 1400 }, "next": "peer_sock" },
+    { "name": "peer_sock", "type": "UdpConnector",
+      "settings": { "address": "$peer", "port": $t } }
+EOF
+      ;;
+    stripe)
+      cat <<EOF
+    { "name": "peer_tx", "type": "ConnectionStripeClient",
+      "settings": { "connections": $sc }, "next": "peer_sock" },
+    { "name": "peer_sock", "type": "TcpConnector",
+      "settings": { "nodelay": true, "address": "$peer", "port": $t } }
+EOF
+      ;;
+    halfduplex)
+      cat <<EOF
+    { "name": "peer_tx", "type": "HalfDuplexClient",
+      "settings": { "upload": "peer_sock_up", "download": "kcp_c_dn" } },
+    { "name": "peer_sock_up", "type": "TcpConnector",
+      "settings": { "nodelay": true, "address": "$peer", "port": $t } },
+    { "name": "kcp_c_dn", "type": "KcpClient",
+      "settings": { "fec": false, "kcp-nodelay": true, "kcp-interval-ms": 10, "kcp-resend": 2, "kcp-no-congestion-control": true, "send-mtu": 1400 }, "next": "peer_sock_dn" },
+    { "name": "peer_sock_dn", "type": "UdpConnector",
+      "settings": { "address": "$peer", "port": $udn } }
+EOF
+      ;;
+    bgp4)
+      cat <<EOF
+    { "name": "peer_tx", "type": "Bgp4Client",
+      "settings": {}, "next": "peer_sock" },
+    { "name": "peer_sock", "type": "TcpConnector",
+      "settings": { "nodelay": true, "address": "$peer", "port": $t } }
+EOF
+      ;;
+    encryption)
+      cat <<EOF
+    { "name": "peer_tx", "type": "EncryptionClient",
+      "settings": { "algorithm": "chacha20-poly1305", "password": "$sec_esc", "salt": "ww-tunnel", "kdf-iterations": 20000 }, "next": "peer_sock" },
+    { "name": "peer_sock", "type": "TcpConnector",
+      "settings": { "nodelay": true, "address": "$peer", "port": $t } }
+EOF
+      ;;
+    reality)
+      cat <<EOF
+    { "name": "peer_tx", "type": "RealityClient",
+      "settings": { "sni": "$sni_esc", "verify": true, "password": "$sec_esc", "algorithm": "chacha20-poly1305" }, "next": "peer_sock" },
+    { "name": "peer_sock", "type": "TcpConnector",
+      "settings": { "nodelay": true, "address": "$peer", "port": $t } }
+EOF
+      ;;
+    quic)
+      cat <<EOF
+    { "name": "peer_tx", "type": "QuicClient",
+      "settings": { "sni": "$quic_sni_esc", "verify": false, "protocol": "h3" }, "next": "peer_sock" },
+    { "name": "peer_sock", "type": "UdpConnector",
+      "settings": { "address": "$peer", "port": $t } }
+EOF
+      ;;
+    *)
+      cat <<EOF
+    { "name": "peer_tx", "type": "TcpConnector",
+      "settings": { "nodelay": true, "address": "$peer", "port": $t } }
+EOF
+      ;;
+  esac
+}
+
+# --- Consolidated / Smart TCP configs (Reverse & Direct) ---------------
+cfg_rev_server_tcp_smart() { # tag tunnel_port peer_ip transport use_mux use_header udn ports...
+  local tag=$1 t=$2 peer=$3 tr=$4 use_mux=$5 use_hdr=$6 udn=$7; shift 7
   local port_expr wl="" user_next="bridge2"
   port_expr=$(json_port_expr "$@")
   [[ -n $peer ]] && wl=", \"whitelist\": [\"$(cidr_of "$peer")\"]"
@@ -460,21 +752,17 @@ cfg_rev_server_tcp_smart() { # tag tunnel_port peer_ip use_mux use_header ports.
   local hdr_node=""
   if (( use_hdr )); then
     user_next="hdr_c"
-    hdr_node=$(cat <<EOF
-    { "name": "hdr_c", "type": "HeaderClient",
-      "settings": { "data": "src_context->port" }, "next": "bridge2" },
-EOF
-)
+    hdr_node="    { \"name\": \"hdr_c\", \"type\": \"HeaderClient\", \"settings\": { \"data\": \"src_context->port\" }, \"next\": \"bridge2\" },"$'\n'
   fi
 
   local mux_node="" rev_entry="reverse_server"
   if (( use_mux )); then
     rev_entry="mux_s"
-    mux_node=$(cat <<EOF
-    { "name": "mux_s", "type": "MuxServer", "settings": {}, "next": "reverse_server" },
-EOF
-)
+    mux_node="    { \"name\": \"mux_s\", \"type\": \"MuxServer\", \"settings\": {}, \"next\": \"reverse_server\" },"$'\n'
   fi
+
+  local carrier_nodes
+  carrier_nodes=$(responder_carrier_nodes "$t" "$udn" "$wl" "$tr" "$rev_entry")
 
   cat <<EOF
 {
@@ -482,38 +770,36 @@ EOF
   "nodes": [
     { "name": "users_in", "type": "TcpListener",
       "settings": { "address": "$LISTEN_ADDR", "port": $port_expr, "nodelay": true }, "next": "$user_next" },
-${hdr_node:+${hdr_node}
-}    { "name": "bridge2", "type": "Bridge", "settings": { "pair": "bridge1" } },
+${hdr_node}    { "name": "bridge2", "type": "Bridge", "settings": { "pair": "bridge1" } },
     { "name": "bridge1", "type": "Bridge", "settings": { "pair": "bridge2" } },
     { "name": "reverse_server", "type": "ReverseServer", "settings": {}, "next": "bridge1" },
-${mux_node:+${mux_node}
-}    { "name": "kharej_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, "nodelay": true$wl }, "next": "$rev_entry" }
+${mux_node}${carrier_nodes}
   ]
 }
 EOF
 }
 
-cfg_rev_client_tcp_smart() { # tag tunnel_port iran_ip use_mux use_header single_port_or_0 mux_conns
-  local tag=$1 t=$2 iran=$3 use_mux=$4 use_hdr=$5 single_p=$6 mux_conns=$7
-  local out_port bridge1_next="core_out" hdr_node="" rev_next="iran_out" mux_node=""
+cfg_rev_client_tcp_smart() { # tag tunnel_port iran_ip transport use_mux use_header single_port mux_conns udn
+  local tag=$1 t=$2 iran=$3 tr=$4 use_mux=$5 use_hdr=$6 single_p=$7 mux_conns=$8 udn=$9
+  local out_port bridge1_next="core_out" hdr_node="" rev_next="peer_tx" mux_node="" min_u=$MIN_UNUSED
+
+  [[ $tr == preconnect ]] && (( min_u < 16 )) && min_u=16
 
   if (( use_hdr )); then
     out_port="\"dest_context->port\""
     bridge1_next="hdr_s"
-    hdr_node=$(cat <<EOF
-    { "name": "hdr_s", "type": "HeaderServer",
-      "settings": { "override": "dest_context->port" }, "next": "core_out" },
-EOF
-)
+    hdr_node="    { \"name\": \"hdr_s\", \"type\": \"HeaderServer\", \"settings\": { \"override\": \"dest_context->port\" }, \"next\": \"core_out\" },"$'\n'
   else
     out_port="$single_p"
   fi
 
   if (( use_mux )); then
     rev_next="mux_c"
-    mux_node="    $(mux_client_node_json "mux_c" "iran_out" "$mux_conns"),"
+    mux_node="    $(mux_client_node_json "mux_c" "peer_tx" "$mux_conns"),"$'\n'
   fi
+
+  local carrier_nodes
+  carrier_nodes=$(initiator_carrier_nodes "$iran" "$t" "$udn" "$tr")
 
   cat <<EOF
 {
@@ -521,30 +807,26 @@ EOF
   "nodes": [
     { "name": "core_out", "type": "TcpConnector",
       "settings": { "nodelay": true, "address": "127.0.0.1", "port": $out_port } },
-${hdr_node:+${hdr_node}
-}    { "name": "bridge1", "type": "Bridge", "settings": { "pair": "bridge2" }, "next": "$bridge1_next" },
+${hdr_node}    { "name": "bridge1", "type": "Bridge", "settings": { "pair": "bridge2" }, "next": "$bridge1_next" },
     { "name": "bridge2", "type": "Bridge", "settings": { "pair": "bridge1" }, "next": "reverse_client" },
-    { "name": "reverse_client", "type": "ReverseClient", "settings": { "minimum-unused": $MIN_UNUSED }, "next": "$rev_next" },
-${mux_node:+${mux_node}
-}    { "name": "iran_out", "type": "TcpConnector",
-      "settings": { "nodelay": true, "address": "$iran", "port": $t } }
+    { "name": "reverse_client", "type": "ReverseClient", "settings": { "minimum-unused": $min_u }, "next": "$rev_next" },
+${mux_node}${carrier_nodes}
   ]
 }
 EOF
 }
 
-cfg_dir_server_tcp_smart() { # tag tunnel_port kharej_ip engine(mux|preconnect|raw) use_header mux_conns ports...
-  local tag=$1 t=$2 kh=$3 engine=$4 use_hdr=$5 mux_conns=$6; shift 6
-  local port_expr user_next mid_nodes=""
+cfg_dir_server_tcp_smart() { # tag tunnel_port kharej_ip transport use_mux use_header mux_conns udn ports...
+  local tag=$1 t=$2 kh=$3 tr=$4 use_mux=$5 use_hdr=$6 mux_conns=$7 udn=$8; shift 8
+  local port_expr user_next mid_nodes="" engine_node="peer_tx"
   port_expr=$(json_port_expr "$@")
 
-  local engine_node="kharej_out"
-  if [[ $engine == mux ]]; then
+  if (( use_mux )); then
     engine_node="mux_c"
-    mid_nodes+="    $(mux_client_node_json "mux_c" "kharej_out" "$mux_conns"),"$'\n'
-  elif [[ $engine == preconnect ]]; then
+    mid_nodes+="    $(mux_client_node_json "mux_c" "peer_tx" "$mux_conns"),"$'\n'
+  elif [[ $tr == preconnect ]]; then
     engine_node="pre_c"
-    mid_nodes+="    { \"name\": \"pre_c\", \"type\": \"PreConnectClient\", \"settings\": { \"minimum-unused\": 4, \"unused-timeout-ms\": 25000 }, \"next\": \"kharej_out\" },"$'\n'
+    mid_nodes+="    { \"name\": \"pre_c\", \"type\": \"PreConnectClient\", \"settings\": { \"minimum-unused\": 4, \"unused-timeout-ms\": 25000 }, \"next\": \"peer_tx\" },"$'\n'
   fi
 
   if (( use_hdr )); then
@@ -554,69 +836,75 @@ cfg_dir_server_tcp_smart() { # tag tunnel_port kharej_ip engine(mux|preconnect|r
     user_next="$engine_node"
   fi
 
+  local carrier_nodes
+  carrier_nodes=$(initiator_carrier_nodes "$kh" "$t" "$udn" "$tr")
+
   cat <<EOF
 {
   "name": "iran_direct_tcp_$tag",
   "nodes": [
     { "name": "users_in", "type": "TcpListener",
       "settings": { "address": "$LISTEN_ADDR", "port": $port_expr, "nodelay": true }, "next": "$user_next" },
-${mid_nodes}    { "name": "kharej_out", "type": "TcpConnector",
-      "settings": { "nodelay": true, "address": "$kh", "port": $t } }
+${mid_nodes}${carrier_nodes}
   ]
 }
 EOF
 }
 
-cfg_dir_client_tcp_smart() { # tag tunnel_port iran_ip_opt engine(mux|preconnect|raw) use_header single_port_or_0
-  local tag=$1 t=$2 peer=$3 engine=$4 use_hdr=$5 single_p=$6
-  local wl="" out_port="\"dest_context->port\"" in_next="core_out" mid_nodes=""
+cfg_dir_client_tcp_smart() { # tag tunnel_port iran_ip_opt transport use_mux use_header single_port udn
+  local tag=$1 t=$2 peer=$3 tr=$4 use_mux=$5 use_hdr=$6 single_p=$7 udn=$8
+  local wl="" out_port="\"dest_context->port\"" after_engine="core_out" mid_nodes="" target="core_out"
   [[ -n $peer ]] && wl=", \"whitelist\": [\"$(cidr_of "$peer")\"]"
   (( use_hdr )) || out_port="$single_p"
 
-  local after_engine="core_out"
   if (( use_hdr )); then
     after_engine="hdr_s"
     mid_nodes="    { \"name\": \"hdr_s\", \"type\": \"HeaderServer\", \"settings\": { \"override\": \"dest_context->port\" }, \"next\": \"core_out\" },"$'\n'
   fi
 
-  if [[ $engine == mux ]]; then
-    in_next="mux_s"
-    mid_nodes="    { \"name\": \"mux_s\", \"type\": \"MuxServer\", \"settings\": {}, \"next\": \"$after_engine\" },"$'\n'"$mid_nodes"
-  elif [[ $engine == preconnect ]]; then
-    in_next="pre_s"
-    mid_nodes="    { \"name\": \"pre_s\", \"type\": \"PreConnectServer\", \"settings\": { \"initial-idle-timeout-ms\": 60000 }, \"next\": \"$after_engine\" },"$'\n'"$mid_nodes"
+  if (( use_mux )); then
+    target="mux_s"
+    mid_nodes+="    { \"name\": \"mux_s\", \"type\": \"MuxServer\", \"settings\": {}, \"next\": \"$after_engine\" },"$'\n'
+  elif [[ $tr == preconnect ]]; then
+    target="pre_s"
+    mid_nodes+="    { \"name\": \"pre_s\", \"type\": \"PreConnectServer\", \"settings\": { \"initial-idle-timeout-ms\": 60000 }, \"next\": \"$after_engine\" },"$'\n'
   else
-    in_next="$after_engine"
+    target="$after_engine"
   fi
+
+  local carrier_nodes
+  carrier_nodes=$(responder_carrier_nodes "$t" "$udn" "$wl" "$tr" "$target")
 
   cat <<EOF
 {
   "name": "kharej_direct_tcp_$tag",
   "nodes": [
-    { "name": "iran_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, "nodelay": true$wl }, "next": "$in_next" },
-${mid_nodes}    { "name": "core_out", "type": "TcpConnector",
-      "settings": { "nodelay": true, "address": "127.0.0.1", "port": $out_port } }
+    { "name": "core_out", "type": "TcpConnector",
+      "settings": { "nodelay": true, "address": "127.0.0.1", "port": $out_port } },
+${mid_nodes}${carrier_nodes}
   ]
 }
 EOF
 }
 
-# --- Reverse UDP (UdpOverTcp + Reverse + optional Mux/Header) ----------
-cfg_rev_server_udp_smart() { # tag tunnel_port peer_ip use_mux use_header ports...
-  local tag=$1 t=$2 peer=$3 use_mux=$4 use_hdr=$5; shift 5
+# --- Reverse UDP (UdpOverTcp + Reverse + selected carrier) -----------
+cfg_rev_server_udp_smart() { # tag tunnel_port peer_ip transport use_mux use_header udn ports...
+  local tag=$1 t=$2 peer=$3 tr=$4 use_mux=$5 use_hdr=$6 udn=$7; shift 7
   local port_expr wl="" u2t_next="bridge2" hdr_node="" mux_node="" rev_entry="reverse_server"
   port_expr=$(json_port_expr "$@")
   [[ -n $peer ]] && wl=", \"whitelist\": [\"$(cidr_of "$peer")\"]"
 
   if (( use_hdr )); then
     u2t_next="hdr_c"
-    hdr_node="    { \"name\": \"hdr_c\", \"type\": \"HeaderClient\", \"settings\": { \"data\": \"src_context->port\" }, \"next\": \"bridge2\" },"
+    hdr_node="    { \"name\": \"hdr_c\", \"type\": \"HeaderClient\", \"settings\": { \"data\": \"src_context->port\" }, \"next\": \"bridge2\" },"$'\n'
   fi
   if (( use_mux )); then
     rev_entry="mux_s"
-    mux_node="    { \"name\": \"mux_s\", \"type\": \"MuxServer\", \"settings\": {}, \"next\": \"reverse_server\" },"
+    mux_node="    { \"name\": \"mux_s\", \"type\": \"MuxServer\", \"settings\": {}, \"next\": \"reverse_server\" },"$'\n'
   fi
+
+  local carrier_nodes
+  carrier_nodes=$(responder_carrier_nodes "$t" "$udn" "$wl" "$tr" "$rev_entry")
 
   cat <<EOF
 {
@@ -625,32 +913,32 @@ cfg_rev_server_udp_smart() { # tag tunnel_port peer_ip use_mux use_header ports.
     { "name": "users_in_udp", "type": "UdpListener",
       "settings": { "address": "$LISTEN_ADDR", "port": $port_expr }, "next": "udp_over_tcp" },
     { "name": "udp_over_tcp", "type": "UdpOverTcpClient", "settings": {}, "next": "$u2t_next" },
-${hdr_node:+${hdr_node}
-}    { "name": "bridge2", "type": "Bridge", "settings": { "pair": "bridge1" } },
+${hdr_node}    { "name": "bridge2", "type": "Bridge", "settings": { "pair": "bridge1" } },
     { "name": "bridge1", "type": "Bridge", "settings": { "pair": "bridge2" } },
     { "name": "reverse_server", "type": "ReverseServer", "settings": {}, "next": "bridge1" },
-${mux_node:+${mux_node}
-}    { "name": "kharej_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, "nodelay": true$wl }, "next": "$rev_entry" }
+${mux_node}${carrier_nodes}
   ]
 }
 EOF
 }
 
-cfg_rev_client_udp_smart() { # tag tunnel_port iran_ip use_mux use_header single_port_or_0 mux_conns
-  local tag=$1 t=$2 iran=$3 use_mux=$4 use_hdr=$5 single_p=$6 mux_conns=$7
-  local out_port="$single_p" bridge1_next="udp_over_tcp" hdr_node="" rev_next="iran_out" mux_node=""
+cfg_rev_client_udp_smart() { # tag tunnel_port iran_ip transport use_mux use_header single_port mux_conns udn
+  local tag=$1 t=$2 iran=$3 tr=$4 use_mux=$5 use_hdr=$6 single_p=$7 mux_conns=$8 udn=$9
+  local out_port="$single_p" bridge1_next="udp_over_tcp" hdr_node="" rev_next="peer_tx" mux_node=""
   local min_udp=$(( MIN_UNUSED > 4 ? 4 : MIN_UNUSED ))
 
   if (( use_hdr )); then
     out_port="\"dest_context->port\""
     bridge1_next="hdr_s"
-    hdr_node="    { \"name\": \"hdr_s\", \"type\": \"HeaderServer\", \"settings\": { \"override\": \"dest_context->port\" }, \"next\": \"udp_over_tcp\" },"
+    hdr_node="    { \"name\": \"hdr_s\", \"type\": \"HeaderServer\", \"settings\": { \"override\": \"dest_context->port\" }, \"next\": \"udp_over_tcp\" },"$'\n'
   fi
   if (( use_mux )); then
     rev_next="mux_c"
-    mux_node="    $(mux_client_node_json "mux_c" "iran_out" "$mux_conns"),"
+    mux_node="    $(mux_client_node_json "mux_c" "peer_tx" "$mux_conns"),"$'\n'
   fi
+
+  local carrier_nodes
+  carrier_nodes=$(initiator_carrier_nodes "$iran" "$t" "$udn" "$tr")
 
   cat <<EOF
 {
@@ -659,13 +947,10 @@ cfg_rev_client_udp_smart() { # tag tunnel_port iran_ip use_mux use_header single
     { "name": "core_out_udp", "type": "UdpConnector",
       "settings": { "address": "127.0.0.1", "port": $out_port } },
     { "name": "udp_over_tcp", "type": "UdpOverTcpServer", "settings": {}, "next": "core_out_udp" },
-${hdr_node:+${hdr_node}
-}    { "name": "bridge1", "type": "Bridge", "settings": { "pair": "bridge2" }, "next": "$bridge1_next" },
+${hdr_node}    { "name": "bridge1", "type": "Bridge", "settings": { "pair": "bridge2" }, "next": "$bridge1_next" },
     { "name": "bridge2", "type": "Bridge", "settings": { "pair": "bridge1" }, "next": "reverse_client" },
     { "name": "reverse_client", "type": "ReverseClient", "settings": { "minimum-unused": $min_udp }, "next": "$rev_next" },
-${mux_node:+${mux_node}
-}    { "name": "iran_out", "type": "TcpConnector",
-      "settings": { "nodelay": true, "address": "$iran", "port": $t } }
+${mux_node}${carrier_nodes}
   ]
 }
 EOF
@@ -708,7 +993,10 @@ generate_configs() {
   local role=$1 mode=$2 udp=$3 base=$4 peer=$5 transport=${6:-${TRANSPORT:-mux}}
   local mux_conns; mux_conns=$(compute_mux_conns)
   local use_mux=0
-  [[ $transport == mux ]] && use_mux=1
+  if transport_uses_mux "$transport"; then
+    use_mux=1
+    [[ $transport == stripe ]] && mux_conns=1
+  fi
 
   if ipv6_supported; then
     LISTEN_ADDR="::"
@@ -720,58 +1008,66 @@ generate_configs() {
   fi
   rm -f "$WW_DIR"/config_*.json
 
-  local files=() consolidated=() low_ports=() i=0 p t f
+  local files=() consolidated=() low_ports=() i=0 low_idx=0 p t utp hd_dn hd_udp_dn f
   for p in "${PORTS[@]}"; do
     i=$((i + 1))
     t=$((base + i))
     if [[ $transport == raw ]] || (( p < 10 )); then
-      low_ports+=("$p:$t:$((base + 500 + i))")
+      if [[ $transport == raw ]]; then
+        hd_dn=0; hd_udp_dn=0
+      else
+        low_idx=$((low_idx + 1))
+        hd_dn=$((base + 450 + low_idx))
+        hd_udp_dn=$((base + 950 + low_idx))
+      fi
+      low_ports+=("$p:$t:$((base + 500 + i)):$hd_dn:$hd_udp_dn")
     else
       consolidated+=("$p")
     fi
   done
 
-  # 1) Consolidated TCP (>=10) when transport is mux or preconnect
+  # 1) Consolidated TCP (>=10) with active outer transport
   if (( ${#consolidated[@]} > 0 )); then
     local use_hdr=0 single_p=0
     (( ${#consolidated[@]} > 1 )) && use_hdr=1 || single_p=${consolidated[0]}
     f="config_tcp_tunnel.json"
     case "$role-$mode" in
-      server-reverse) cfg_rev_server_tcp_smart "tunnel" "$base" "$peer" "$use_mux" "$use_hdr" "${consolidated[@]}" ;;
-      client-reverse) cfg_rev_client_tcp_smart "tunnel" "$base" "$peer" "$use_mux" "$use_hdr" "$single_p" "$mux_conns" ;;
-      server-direct)  cfg_dir_server_tcp_smart "tunnel" "$base" "$peer" "$transport" "$use_hdr" "$mux_conns" "${consolidated[@]}" ;;
-      client-direct)  cfg_dir_client_tcp_smart "tunnel" "$base" "$peer" "$transport" "$use_hdr" "$single_p" ;;
+      server-reverse) cfg_rev_server_tcp_smart "tunnel" "$base" "$peer" "$transport" "$use_mux" "$use_hdr" "$((base + 450))" "${consolidated[@]}" ;;
+      client-reverse) cfg_rev_client_tcp_smart "tunnel" "$base" "$peer" "$transport" "$use_mux" "$use_hdr" "$single_p" "$mux_conns" "$((base + 450))" ;;
+      server-direct)  cfg_dir_server_tcp_smart "tunnel" "$base" "$peer" "$transport" "$use_mux" "$use_hdr" "$mux_conns" "$((base + 450))" "${consolidated[@]}" ;;
+      client-direct)  cfg_dir_client_tcp_smart "tunnel" "$base" "$peer" "$transport" "$use_mux" "$use_hdr" "$single_p" "$((base + 450))" ;;
     esac > "$WW_DIR/$f"
     files+=("$f")
 
     if [[ $udp == 1 && $mode == reverse ]]; then
       f="config_udp_tunnel.json"
       case "$role" in
-        server) cfg_rev_server_udp_smart "tunnel" "$((base + 500))" "$peer" "$use_mux" "$use_hdr" "${consolidated[@]}" ;;
-        client) cfg_rev_client_udp_smart "tunnel" "$((base + 500))" "$peer" "$use_mux" "$use_hdr" "$single_p" "$mux_conns" ;;
+        server) cfg_rev_server_udp_smart "tunnel" "$((base + 500))" "$peer" "$transport" "$use_mux" "$use_hdr" "$((base + 950))" "${consolidated[@]}" ;;
+        client) cfg_rev_client_udp_smart "tunnel" "$((base + 500))" "$peer" "$transport" "$use_mux" "$use_hdr" "$single_p" "$mux_conns" "$((base + 950))" ;;
       esac > "$WW_DIR/$f"
       files+=("$f")
     fi
   fi
 
-  # 2) Individual per-port TCP configs (raw mode or ports < 10)
-  local entry tp utp
+  # 2) Individual per-port configs (Raw mode or ports < 10 bypassing HeaderClient/Server)
+  local entry low_tr
+  low_tr="$transport"
   for entry in "${low_ports[@]}"; do
-    IFS=':' read -r p tp utp <<< "$entry"
+    IFS=':' read -r p t utp hd_dn hd_udp_dn <<< "$entry"
     f="config_tcp_$p.json"
     case "$role-$mode" in
-      server-reverse) cfg_rev_server_tcp_smart "$p" "$tp" "$peer" 0 0 "$p" ;;
-      client-reverse) cfg_rev_client_tcp_smart "$p" "$tp" "$peer" 0 0 "$p" "$mux_conns" ;;
-      server-direct)  cfg_dir_server_tcp_smart "$p" "$tp" "$peer" "raw" 0 "$mux_conns" "$p" ;;
-      client-direct)  cfg_dir_client_tcp_smart "$p" "$tp" "$peer" "raw" 0 "$p" ;;
+      server-reverse) cfg_rev_server_tcp_smart "$p" "$t" "$peer" "$low_tr" 0 0 "$hd_dn" "$p" ;;
+      client-reverse) cfg_rev_client_tcp_smart "$p" "$t" "$peer" "$low_tr" 0 0 "$p" "$mux_conns" "$hd_dn" ;;
+      server-direct)  cfg_dir_server_tcp_smart "$p" "$t" "$peer" "$low_tr" 0 0 "$mux_conns" "$hd_dn" "$p" ;;
+      client-direct)  cfg_dir_client_tcp_smart "$p" "$t" "$peer" "$low_tr" 0 0 "$p" "$hd_dn" ;;
     esac > "$WW_DIR/$f"
     files+=("$f")
 
     if [[ $udp == 1 && $mode == reverse ]]; then
       f="config_udp_$p.json"
       case "$role" in
-        server) cfg_rev_server_udp_smart "$p" "$utp" "$peer" 0 0 "$p" ;;
-        client) cfg_rev_client_udp_smart "$p" "$utp" "$peer" 0 0 "$p" "$mux_conns" ;;
+        server) cfg_rev_server_udp_smart "$p" "$utp" "$peer" "$low_tr" 0 0 "$hd_udp_dn" "$p" ;;
+        client) cfg_rev_client_udp_smart "$p" "$utp" "$peer" "$low_tr" 0 0 "$p" "$mux_conns" "$hd_udp_dn" ;;
       esac > "$WW_DIR/$f"
       files+=("$f")
     fi
@@ -792,7 +1088,7 @@ generate_configs() {
     done
   fi
 
-  write_core_json "${files[@]}"
+  write_core_json --transport "$transport" "${files[@]}"
 }
 
 # ---------------------------------------------------------------------
@@ -899,6 +1195,34 @@ EOF
   fi
 }
 
+ensure_quic_cert() {
+  local role=$1 mode=$2 tr=$3
+  [[ $tr == quic ]] || return 0
+  # Only responder runs QuicServer (server-reverse or client-direct)
+  [[ "$role-$mode" == "server-reverse" || "$role-$mode" == "client-direct" ]] || return 0
+  mkdir -p "$WW_DIR/certs"
+  if [[ -s $WW_DIR/certs/quic.crt && -s $WW_DIR/certs/quic.key ]]; then
+    return 0
+  fi
+  if ! command -v openssl >/dev/null 2>&1; then
+    info "Installing openssl for QUIC self-signed certificate..."
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get update -y >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y openssl >/dev/null 2>&1
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y openssl >/dev/null 2>&1
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y openssl >/dev/null 2>&1
+    fi
+  fi
+  command -v openssl >/dev/null 2>&1 || { err "openssl is required for QUIC self-signed cert generation."; return 1; }
+  local sni=${QUIC_SNI:-quic.waterwall.local}
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$WW_DIR/certs/quic.key" -out "$WW_DIR/certs/quic.crt" \
+    -days 3650 -subj "/CN=$sni" >/dev/null 2>&1 || { err "Failed to generate QUIC certificate."; return 1; }
+  chmod 600 "$WW_DIR/certs/quic.key" 2>/dev/null || true
+  ok "QUIC self-signed TLS certificate ready ($WW_DIR/certs/quic.crt)."
+}
+
 apply_firewall_rules() {
   local role=$1 mode=$2 udp=$3
   compute_tunnel_ports "$BASE" "$udp" "$mode" "$TRANSPORT"
@@ -906,13 +1230,13 @@ apply_firewall_rules() {
     open_firewall tcp "${PORTS[@]}"
     [[ $udp == 1 ]] && open_firewall udp "${PORTS[@]}"
     if [[ $mode == reverse ]]; then
-      open_firewall tcp "${TUNNEL_TCP_PORTS[@]}"
-      [[ $udp == 1 ]] && open_firewall tcp "${TUNNEL_UDP_PORTS[@]}"
+      (( ${#TUNNEL_CARRIER_TCP[@]} > 0 )) && open_firewall tcp "${TUNNEL_CARRIER_TCP[@]}"
+      (( ${#TUNNEL_CARRIER_UDP[@]} > 0 )) && open_firewall udp "${TUNNEL_CARRIER_UDP[@]}"
     fi
   else
     if [[ $mode == direct ]]; then
-      open_firewall tcp "${TUNNEL_TCP_PORTS[@]}"
-      [[ $udp == 1 ]] && open_firewall udp "${TUNNEL_UDP_PORTS[@]}"
+      (( ${#TUNNEL_CARRIER_TCP[@]} > 0 )) && open_firewall tcp "${TUNNEL_CARRIER_TCP[@]}"
+      (( ${#TUNNEL_CARRIER_UDP[@]} > 0 )) && open_firewall udp "${TUNNEL_CARRIER_UDP[@]}"
     fi
   fi
 }
@@ -935,6 +1259,7 @@ optimize_existing() {
       TRANSPORT=raw
     fi
   fi
+  ensure_quic_cert "$ROLE" "$MODE" "$TRANSPORT" || return
   generate_configs "$ROLE" "$MODE" "$UDP" "$BASE" "$PEER" "$TRANSPORT"
   save_state "$ROLE"
   tune_sysctl
@@ -943,12 +1268,57 @@ optimize_existing() {
   create_service
   sleep 2
   if systemctl is-active --quiet "$SERVICE_NAME"; then
-    ok "Tunnel restarted with optimized settings (transport: $TRANSPORT)."
+    ok "Tunnel restarted with optimized settings (protocol: $(transport_label "$TRANSPORT"))."
   else
     err "Service did not start -> journalctl -u $SERVICE_NAME -n 50"
   fi
   info "IPv6 dual-stack listening: $( [[ $IPV6 == 1 ]] && echo enabled || echo 'not available on this kernel')"
   info "Run this option on BOTH servers so transport modes match."
+}
+
+# Change tunnel protocol/transport without reinstalling (keeps Role/Mode/Ports/UDP/Base/Peer)
+switch_protocol() {
+  clear; echo -e "${BOLD}=== Change Tunnel Protocol / Transport (no reinstall) ===${NC}"
+  if [[ ! -f $STATE_FILE ]]; then
+    warn "No tunnel installed. Run Install Server or Install Client first."
+    return
+  fi
+  load_state
+  local saved_ports=$PORTS
+  parse_ports "$saved_ports" || { err "Saved ports are invalid."; return; }
+  local old_tr=${TRANSPORT:-raw}
+  echo -e " Role             : ${GREEN}$ROLE${NC} ($MODE)"
+  echo -e " Current protocol : ${CYAN}$(transport_label "$old_tr")${NC}"
+  echo -e " Forwarded ports  : $(format_ports_preview "${PORTS[@]}")"
+  echo -e " Base port        : $BASE"
+  echo -e " Peer IP          : ${PEER:-any}"
+
+  choose_transport "$(transport_index "$old_tr")"
+  configure_transport_params "$ROLE" "$MODE" "$TRANSPORT"
+
+  if tunnel_port_overlaps_user_ports "$BASE" "$UDP" "$MODE" "$TRANSPORT"; then
+    warn "New protocol ports conflict with your forwarded ports (${PORTS[*]}). Choose another base port."
+    read_base_port "$BASE"
+  fi
+
+  ensure_quic_cert "$ROLE" "$MODE" "$TRANSPORT" || return
+  generate_configs "$ROLE" "$MODE" "$UDP" "$BASE" "$PEER" "$TRANSPORT"
+  save_state "$ROLE"
+  tune_sysctl
+  apply_firewall_rules "$ROLE" "$MODE" "$UDP"
+  check_ufw_ipv6
+  create_service
+  sleep 2
+  if systemctl is-active --quiet "$SERVICE_NAME"; then
+    ok "Protocol switched: $old_tr -> $TRANSPORT ($(transport_label "$TRANSPORT"))."
+  else
+    err "Service did not start -> journalctl -u $SERVICE_NAME -n 50"
+  fi
+  if [[ $TRANSPORT == encryption || $TRANSPORT == reality ]]; then
+    info "Shared password: $PROTO_SECRET"
+    [[ $TRANSPORT == reality ]] && info "Reality SNI: $REALITY_SNI"
+  fi
+  warn "IMPORTANT: Run 'Change Tunnel Protocol' on the OTHER server with the exact same protocol${PROTO_SECRET:+ and password}!"
 }
 
 # ---------------------------------------------------------------------
@@ -966,29 +1336,96 @@ choose_mode() {
   esac
 }
 
-choose_transport() {
+choose_transport() { # [default_choice]
+  local def=${1:-1}
   echo
-  echo -e "${BOLD}Transport optimization:${NC}"
-  echo "  1) Mux        (Persistent warm carrier pool, fastest browsing & single tunnel port) [recommended]"
+  echo -e "${BOLD}Tunnel protocol / transport ($MODE mode):${NC}"
+  echo "   1) Mux              (Persistent warm TCP pool, fastest browsing & single port) [recommended]"
   if [[ $MODE == direct ]]; then
-    echo "  2) PreConnect (Pre-warmed dedicated socket per user, zero HOL blocking; client-speaks-first)"
-    echo "  3) Raw        (1:1 plain TCP, supports server-speaks-first like SMTP/DB)"
+    echo "   2) PreConnect       (Pre-warmed 1:1 sockets per user, zero HOL blocking; client-speaks-first)"
   else
-    echo "  2) Raw        (Dedicated socket per user, zero Mux HOL; uses MIN_UNUSED=$MIN_UNUSED/worker)"
+    echo "   2) PreConnect Pool  (Dedicated pre-warmed sockets MIN_UNUSED>=16, zero Mux HOL blocking)"
   fi
-  local c; read -rp "Select [1]: " c
-  if [[ $MODE == direct ]]; then
-    case "${c:-1}" in
-      2) TRANSPORT=preconnect ;;
-      3) TRANSPORT=raw ;;
-      *) TRANSPORT=mux ;;
-    esac
-  else
-    case "${c:-1}" in
-      2) TRANSPORT=raw ;;
-      *) TRANSPORT=mux ;;
-    esac
+  echo "   3) Raw              (1:1 plain TCP, supports server-speaks-first like SMTP/DB)"
+  echo "   4) KCP              (Fast reliable UDP with nodelay; bypasses TCP throttling/jitter)"
+  echo "   5) KCP + FEC        (UDP + Reed-Solomon FEC; recovers ~20% packet loss automatically)"
+  echo "   6) ConnectionStripe (Stripes across N parallel TCP sockets; beats per-conn speed caps)"
+  echo "   7) HalfDuplex       (Split TCP upload + KCP/UDP download; beats asymmetric shaping)"
+  echo "   8) BGP4             (BGP-like TCP framing camouflage; zero certs/keys)"
+  echo "   9) Encryption       (Fast ChaCha20-Poly1305 AEAD TLS-like records; shared password)"
+  echo "  10) Reality v2       (TLS 1.3 handshake camouflage + AEAD encryption; shared SNI & password)"
+  echo "  11) QUIC v1          (Encrypted TLS 1.3 over UDP via Google QUICHE; auto self-signed cert)"
+  local c; read -rp "Select [$def]: " c
+  case "${c:-$def}" in
+    2)  TRANSPORT=preconnect ;;
+    3)  TRANSPORT=raw ;;
+    4)  TRANSPORT=kcp ;;
+    5)  TRANSPORT=kcp-fec ;;
+    6)  TRANSPORT=stripe ;;
+    7)  TRANSPORT=halfduplex ;;
+    8)  TRANSPORT=bgp4 ;;
+    9)  TRANSPORT=encryption ;;
+    10) TRANSPORT=reality ;;
+    11) TRANSPORT=quic ;;
+    *)  TRANSPORT=mux ;;
+  esac
+}
+
+gen_random_secret() {
+  local s=""
+  if [[ -r /dev/urandom ]]; then
+    s=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c 20)
   fi
+  [[ -n $s ]] || s="WaterWallSecret$(date +%s)"
+  printf '%s' "${s:0:24}"
+}
+
+configure_transport_params() { # role mode transport
+  local role=${1:-$ROLE} mode=${2:-$MODE} tr=${3:-$TRANSPORT}
+  case "$tr" in
+    stripe)
+      while true; do
+        ask "Parallel TCP connections per carrier (2-32)" "${STRIPE_CONNS:-8}"
+        if [[ $REPLY =~ ^[0-9]+$ ]] && (( 10#$REPLY >= 2 && 10#$REPLY <= 32 )); then
+          STRIPE_CONNS=$((10#$REPLY))
+          break
+        fi
+        err "Enter an integer between 2 and 32."
+      done
+      ;;
+    encryption|reality)
+      local def_sec=${PROTO_SECRET:-}
+      [[ -z $def_sec ]] && def_sec=$(gen_random_secret)
+      while true; do
+        ask "Shared secret password (1-32 chars, MUST match other server)" "$def_sec"
+        if [[ -n $REPLY ]] && (( ${#REPLY} <= 32 )); then
+          PROTO_SECRET=$REPLY
+          break
+        fi
+        err "Password must be 1 to 32 characters."
+      done
+      if [[ $tr == reality ]]; then
+        while true; do
+          ask "Reality cover domain SNI (TLS 1.3 site on port 443)" "${REALITY_SNI:-www.microsoft.com}"
+          if [[ -n $REPLY && $REPLY != *[[:space:]]* ]]; then
+            REALITY_SNI=$REPLY
+            break
+          fi
+          err "Enter a valid cover hostname without spaces."
+        done
+      fi
+      ;;
+    quic)
+      while true; do
+        ask "QUIC SNI label (must match on both servers)" "${QUIC_SNI:-quic.waterwall.local}"
+        if [[ -n $REPLY && $REPLY != *[[:space:]]* ]]; then
+          QUIC_SNI=$REPLY
+          break
+        fi
+        err "Enter a valid SNI string without spaces."
+      done
+      ;;
+  esac
 }
 
 read_ports() {
@@ -1002,13 +1439,22 @@ read_ports() {
 read_base_port() {
   local n=${#PORTS[@]} max_needed extra=0
   [[ $UDP == 1 && $MODE == reverse ]] && extra=500
-  local hint="TCP uses BASE, UDP uses BASE+500"
-  [[ $MODE == direct && $UDP == 1 ]] && hint="TCP uses BASE, UDP uses BASE+i"
-  [[ $TRANSPORT == raw ]] && hint="port #i uses BASE+i"
+  [[ $TRANSPORT == halfduplex ]] && extra=$(( UDP == 1 && MODE == reverse ? 960 : 460 ))
+  local hint="TCP uses BASE"
+  if transport_uses_udp_carrier "$TRANSPORT"; then
+    hint="UDP carrier uses BASE"
+  elif [[ $TRANSPORT == halfduplex ]]; then
+    hint="TCP BASE + UDP BASE+450"
+  elif [[ $TRANSPORT == raw ]]; then
+    hint="port #i uses BASE+i"
+  fi
+  [[ $UDP == 1 && $MODE == reverse ]] && hint+=", user-UDP +500"
+  [[ $UDP == 1 && $MODE == direct ]] && hint+=", user-UDP BASE+i"
   while true; do
     ask "Tunnel base port ($hint)" "${1:-20000}"
     if valid_port "$REPLY"; then
-      max_needed=$((10#$REPLY + n + extra))
+      max_needed=$((10#$REPLY + (n > extra ? n : extra) + (UDP == 1 && MODE == reverse && TRANSPORT != halfduplex ? n : 0)))
+      (( max_needed < 10#$REPLY + n )) && max_needed=$((10#$REPLY + n))
       if (( max_needed <= 65535 )); then
         if tunnel_port_overlaps_user_ports "$REPLY" "$UDP" "$MODE" "$TRANSPORT"; then
           err "A tunnel port conflicts with one of your forwarded ports (${PORTS[*]}). Choose a different base port."
@@ -1018,7 +1464,7 @@ read_base_port() {
         break
       fi
     fi
-    err "Invalid base port (BASE + ports count + $extra must be <= 65535)."
+    err "Invalid base port (range exceeds 65535)."
   done
 }
 
@@ -1050,16 +1496,25 @@ save_state() {
     printf 'MIN_UNUSED=%q\n' "$MIN_UNUSED"
     printf 'MUX_CONNS=%q\n' "${MUX_CONNS:-}"
     printf 'WORKERS=%q\n' "${WORKERS:-0}"
+    printf 'STRIPE_CONNS=%q\n' "${STRIPE_CONNS:-8}"
+    printf 'PROTO_SECRET=%q\n' "${PROTO_SECRET:-}"
+    printf 'REALITY_SNI=%q\n' "${REALITY_SNI:-www.microsoft.com}"
+    printf 'REALITY_PORT=%q\n' "${REALITY_PORT:-443}"
+    printf 'QUIC_SNI=%q\n' "${QUIC_SNI:-quic.waterwall.local}"
     printf 'INSTALLED=%q\n' "$now"
   } > "$STATE_FILE"
 }
 
 load_state() {
-  unset ROLE MODE TRANSPORT UDP BASE PEER PORTS IPV6 MIN_UNUSED MUX_CONNS WORKERS INSTALLED
+  unset ROLE MODE TRANSPORT UDP BASE PEER PORTS IPV6 MIN_UNUSED MUX_CONNS WORKERS STRIPE_CONNS PROTO_SECRET REALITY_SNI REALITY_PORT QUIC_SNI INSTALLED
   # shellcheck disable=SC1090
   source "$STATE_FILE"
   MIN_UNUSED="${MIN_UNUSED:-8}"
   WORKERS="${WORKERS:-0}"
+  STRIPE_CONNS="${STRIPE_CONNS:-8}"
+  REALITY_SNI="${REALITY_SNI:-www.microsoft.com}"
+  REALITY_PORT="${REALITY_PORT:-443}"
+  QUIC_SNI="${QUIC_SNI:-quic.waterwall.local}"
 }
 
 confirm_overwrite_if_installed() {
@@ -1083,6 +1538,7 @@ install_server() {
   confirm_overwrite_if_installed || return
   choose_mode
   choose_transport
+  configure_transport_params server "$MODE" "$TRANSPORT"
   read_ports
   UDP=0; ask_yn "Forward UDP on these ports too?" y && UDP=1
   read_base_port 20000
@@ -1100,13 +1556,17 @@ install_server() {
   done
   if [[ $MODE == reverse ]]; then
     compute_tunnel_ports "$BASE" "$UDP" "$MODE" "$TRANSPORT"
-    for p in "${TUNNEL_TCP_PORTS[@]}" "${TUNNEL_UDP_PORTS[@]}"; do
+    for p in "${TUNNEL_CARRIER_TCP[@]}"; do
       port_in_use tcp "$p" && { warn "Tunnel TCP port $p is already in use on this server."; busy=1; }
+    done
+    for p in "${TUNNEL_CARRIER_UDP[@]}"; do
+      port_in_use udp "$p" && { warn "Tunnel UDP port $p is already in use on this server."; busy=1; }
     done
   fi
   (( busy )) && ! ask_yn "Continue anyway?" n && return
 
   install_common_core || return
+  ensure_quic_cert server "$MODE" "$TRANSPORT" || return
   systemctl stop "$SERVICE_NAME" 2>/dev/null || true
   generate_configs server "$MODE" "$UDP" "$BASE" "$PEER" "$TRANSPORT"
   save_state server
@@ -1122,8 +1582,9 @@ install_client() {
   confirm_overwrite_if_installed || return
   choose_mode
   choose_transport
+  configure_transport_params client "$MODE" "$TRANSPORT"
   echo
-  warn "Use EXACTLY the same mode, transport, ports (same order if Raw), UDP option and base port as the Iran server."
+  warn "Use EXACTLY the same mode, protocol, secret/SNI (if any), ports (same order if Raw), UDP option and base port as the Iran server."
   read_ports
   UDP=0; ask_yn "Forward UDP on these ports too?" y && UDP=1
   read_base_port 20000
@@ -1137,18 +1598,17 @@ install_client() {
   if [[ $MODE == direct ]]; then
     local busy=0 p
     compute_tunnel_ports "$BASE" "$UDP" "$MODE" "$TRANSPORT"
-    for p in "${TUNNEL_TCP_PORTS[@]}"; do
+    for p in "${TUNNEL_CARRIER_TCP[@]}"; do
       port_in_use tcp "$p" && { warn "Tunnel TCP port $p is already in use on this server."; busy=1; }
     done
-    if [[ $UDP == 1 ]]; then
-      for p in "${TUNNEL_UDP_PORTS[@]}"; do
-        port_in_use udp "$p" && { warn "Tunnel UDP port $p is already in use on this server."; busy=1; }
-      done
-    fi
+    for p in "${TUNNEL_CARRIER_UDP[@]}"; do
+      port_in_use udp "$p" && { warn "Tunnel UDP port $p is already in use on this server."; busy=1; }
+    done
     (( busy )) && ! ask_yn "Continue anyway?" n && return
   fi
 
   install_common_core || return
+  ensure_quic_cert client "$MODE" "$TRANSPORT" || return
   systemctl stop "$SERVICE_NAME" 2>/dev/null || true
   generate_configs client "$MODE" "$UDP" "$BASE" "$PEER" "$TRANSPORT"
   save_state client
@@ -1166,13 +1626,21 @@ print_summary() {
   echo
   echo -e "${BOLD}================ Summary ================${NC}"
   echo -e " Role         : ${GREEN}$role$( [[ $role == server ]] && echo ' (Iran)' || echo ' (Kharej)')${NC}"
-  echo -e " Mode         : $MODE ($TRANSPORT)"
+  echo -e " Mode         : $MODE"
+  echo -e " Protocol     : $(transport_label "$TRANSPORT")"
   echo -e " Ports        : $(format_ports_preview "${PORTS[@]}")"
   echo -e " UDP          : $( [[ $UDP == 1 ]] && echo enabled || echo disabled)"
   echo -e " IPv6         : $( [[ $IPV6 == 1 ]] && echo 'enabled (dual-stack ::)' || echo 'not available on this kernel')"
-  echo -e " Base port    : $BASE  (TCP tunnel: $(format_ports_preview "${TUNNEL_TCP_PORTS[@]}"))"
-  [[ $UDP == 1 ]] && echo -e " UDP tunnel   : $(format_ports_preview "${TUNNEL_UDP_PORTS[@]}") ($TUNNEL_UDP_PROTO)"
-  [[ $TRANSPORT == mux ]] && echo -e " Mux pool     : $(compute_mux_conns) carrier(s)/worker x $(cpu_count) core(s)"
+  echo -e " Base port    : $BASE"
+  (( ${#TUNNEL_CARRIER_TCP[@]} > 0 )) && echo -e " Tunnel TCP   : $(format_ports_preview "${TUNNEL_CARRIER_TCP[@]}")"
+  (( ${#TUNNEL_CARRIER_UDP[@]} > 0 )) && echo -e " Tunnel UDP   : $(format_ports_preview "${TUNNEL_CARRIER_UDP[@]}")"
+  if transport_uses_mux "$TRANSPORT"; then
+    local mc; mc=$(compute_mux_conns); [[ $TRANSPORT == stripe ]] && mc=1
+    echo -e " Mux pool     : $mc carrier(s)/worker x $(cpu_count) core(s)"
+  fi
+  [[ $TRANSPORT == encryption || $TRANSPORT == reality ]] && echo -e " Secret       : $PROTO_SECRET"
+  [[ $TRANSPORT == reality ]] && echo -e " Reality SNI  : $REALITY_SNI"
+  [[ $TRANSPORT == quic ]]    && echo -e " QUIC SNI     : $QUIC_SNI"
   echo -e " Peer IP      : ${PEER:-any}"
   echo -e " Core version : $(cat "$WW_DIR/VERSION" 2>/dev/null)"
   if systemctl is-active --quiet "$SERVICE_NAME"; then
@@ -1200,12 +1668,18 @@ show_status() {
   fi
   load_state
   echo " Role      : $ROLE"
-  echo " Mode      : $MODE (${TRANSPORT:-raw})"
+  echo " Mode      : $MODE"
+  echo " Protocol  : $(transport_label "${TRANSPORT:-raw}")"
   echo " Ports     : $PORTS"
   echo " UDP       : $( [[ $UDP == 1 ]] && echo enabled || echo disabled)"
   echo " IPv6      : $( [[ ${IPV6:-0} == 1 ]] && echo 'enabled (dual-stack ::)' || echo 'not available / not recorded (run Optimize to refresh)')"
   echo " Base port : $BASE"
-  [[ ${TRANSPORT:-raw} == mux ]] && echo " Mux pool  : $(compute_mux_conns) carrier(s)/worker x $(cpu_count) core(s)"
+  if transport_uses_mux "${TRANSPORT:-raw}"; then
+    local mc; mc=$(compute_mux_conns); [[ ${TRANSPORT:-raw} == stripe ]] && mc=1
+    echo " Mux pool  : $mc carrier(s)/worker x $(cpu_count) core(s)"
+  fi
+  [[ ${TRANSPORT:-raw} == reality ]] && echo " SNI       : ${REALITY_SNI:-www.microsoft.com}"
+  [[ ${TRANSPORT:-raw} == quic ]]    && echo " QUIC SNI  : ${QUIC_SNI:-quic.waterwall.local}"
   echo " Peer IP   : ${PEER:-any}"
   echo " Core      : $(cat "$WW_DIR/VERSION" 2>/dev/null)"
   echo " Installed : ${INSTALLED:-unknown}"
@@ -1284,6 +1758,7 @@ main_menu() {
     echo "  3) Status"
     echo "  4) Remove & Uninstall Tunnel"
     echo "  5) Optimize Existing Tunnel (speed fix, no reinstall)"
+    echo "  6) Change Tunnel Protocol / Transport (no reinstall)"
     echo "  0) Exit"
     echo
     local c; read -rp "Select an option: " c
@@ -1293,6 +1768,7 @@ main_menu() {
       3) show_status ;;
       4) uninstall_tunnel; pause ;;
       5) optimize_existing; pause ;;
+      6) switch_protocol; pause ;;
       0) exit 0 ;;
       *) err "Invalid option"; sleep 1 ;;
     esac
@@ -1304,3 +1780,4 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   require_root
   main_menu
 fi
+```
