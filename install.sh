@@ -26,7 +26,7 @@ STRIPE_CONNS="${STRIPE_CONNS:-8}"
 FISHER_TRIES="${FISHER_TRIES:-3}"
 FEC_DATA="${FEC_DATA:-10}"
 FEC_PARITY="${FEC_PARITY:-3}"
-GNS_RATE="${GNS_RATE:-16777216}"
+GNS_RATE="${GNS_RATE:-104857600}"
 PROTO_SECRET="${PROTO_SECRET:-}"
 REALITY_SNI="${REALITY_SNI:-www.microsoft.com}"
 REALITY_PORT="${REALITY_PORT:-443}"
@@ -454,6 +454,19 @@ download_core() {
 # ---------------------------------------------------------------------
 #  Config generation & transport metadata
 # ---------------------------------------------------------------------
+# Returns "true" if kernel socket max >= 16 MiB (allows WaterWall 16 MiB SO_SNDBUF/RCVBUF),
+# otherwise "false" (preserves kernel autotuning without setsockopt failure on restricted VMs).
+sock_large_buf_val() {
+  local wm rm
+  wm=$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 16777216)
+  rm=$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 16777216)
+  if [[ $wm =~ ^[0-9]+$ && $rm =~ ^[0-9]+$ ]] && (( wm >= 16777216 && rm >= 16777216 )); then
+    echo "true"
+  else
+    echo "false"
+  fi
+}
+
 json_port_expr() {
   local -a ports=("$@")
   if (( ${#ports[@]} == 1 )); then
@@ -486,7 +499,7 @@ whitelist_json() {
 
 transport_uses_mux() {
   case "${1:-$TRANSPORT}" in
-    raw|preconnect|keepalive) return 1 ;;
+    tcp|raw|preconnect|keepalive) return 1 ;;
     *) return 0 ;;
   esac
 }
@@ -517,17 +530,18 @@ transport_label() {
     mux)             echo "Mux (Reactive TCP Pool + Splice)" ;;
     mux-credit)      echo "Credit Mux (Adaptive Window + Anti-Stall)" ;;
     mux-rotate)      echo "Mux Rotate (20s Timer + Credit)" ;;
+    tcp)             echo "Plain Fast TCP (0-RTT PreConnect + Unencrypted + Splice)" ;;
     preconnect)      echo "PreConnect Fast-Pool (1:1 warm TCP)" ;;
     raw)             echo "Raw (1:1 plain TCP + native UDP)" ;;
     keepalive)       echo "KeepAlive TCP (1:1 + 10s Dead-Link Watchdog)" ;;
     fisher)          echo "ConnectionFisher (Races ${FISHER_TRIES:-3}x TCP + Mux)" ;;
-    kcp)             echo "KCP (Tuned CC + 0-delay ACK + Mux)" ;;
+    kcp)             echo "KCP (Uncapped Window + No-Collapse + Mux)" ;;
     kcp-fec)         echo "KCP + FEC (Reed-Solomon ${FEC_DATA:-10}/${FEC_PARITY:-3} + Mux)" ;;
     kcp-obfs)        echo "KCP + XOR Obfs (Anti-UDP DPI + Mux)" ;;
     kcp-tls)         echo "KCP + TLS 1.3 (Encrypted UDP + Mux)" ;;
-    gns)             echo "GNS (Valve AES-256-GCM UDP + Mux)" ;;
-    gns-obfs)        echo "GNS + XOR Obfs (Anti-0-Pad DPI + Mux)" ;;
-    enet)            echo "ENet (Reliable UDP 1.3 + Mux)" ;;
+    gns)             echo "GNS (Valve AES-256-GCM UDP Uncapped + Mux)" ;;
+    gns-obfs)        echo "GNS + XOR Obfs (Anti-0-Pad DPI Uncapped + Mux)" ;;
+    enet)            echo "ENet (Reliable UDP 1.3 Uncapped + Mux)" ;;
     quic)            echo "QUIC v1 (TLS 1.3 + BBRv2 UDP + Credit Mux)" ;;
     stripe)          echo "ConnectionStripe (${STRIPE_CONNS:-8}x TCP + Mux)" ;;
     stripe-tls)      echo "ConnectionStripe + TLS 1.3 (${STRIPE_CONNS:-8}x TLS + Mux)" ;;
@@ -541,7 +555,7 @@ transport_label() {
     tls-frag)        echo "TLS 1.3 + ClientHello Frag (Anti-SNI DPI + Mux)" ;;
     ws)              echo "WebSocket (HTTP/1.1 WS + Mux)" ;;
     wss)             echo "WebSocket + TLS 1.3 (WSS + Mux)" ;;
-    http2)           echo "HTTP/2 + TLS 1.3 (h2 Chrome + Mux)" ;;
+    http2)           echo "HTTP/2 + TLS 1.3 (h2 Chrome Uncapped + Mux)" ;;
     http-split)      echo "HTTP/1.1 Split + TLS 1.3 (POST+GET + Mux)" ;;
     rtmp)            echo "RTMP (Media Stream + Mux)" ;;
     rtmps)           echo "RTMPS (RTMP + TLS 1.3 + Mux)" ;;
@@ -555,35 +569,36 @@ transport_index() {
     mux)             echo 1 ;;
     mux-credit)      echo 2 ;;
     mux-rotate)      echo 3 ;;
-    preconnect)      echo 4 ;;
-    raw)             echo 5 ;;
-    keepalive)       echo 6 ;;
-    fisher)          echo 7 ;;
-    kcp)             echo 8 ;;
-    kcp-fec)         echo 9 ;;
-    kcp-obfs)        echo 10 ;;
-    kcp-tls)         echo 11 ;;
-    gns)             echo 12 ;;
-    gns-obfs)        echo 13 ;;
-    enet)            echo 14 ;;
-    quic)            echo 15 ;;
-    stripe)          echo 16 ;;
-    stripe-tls)      echo 17 ;;
-    halfduplex)      echo 18 ;;
-    halfduplex-quic) echo 19 ;;
-    bgp4)            echo 20 ;;
-    obfs)            echo 21 ;;
-    encryption)      echo 22 ;;
-    encryption-aes)  echo 23 ;;
-    tls)             echo 24 ;;
-    tls-frag)        echo 25 ;;
-    ws)              echo 26 ;;
-    wss)             echo 27 ;;
-    http2)           echo 28 ;;
-    http-split)      echo 29 ;;
-    rtmp)            echo 30 ;;
-    rtmps)           echo 31 ;;
-    reality)         echo 32 ;;
+    tcp)             echo 4 ;;
+    preconnect)      echo 5 ;;
+    raw)             echo 6 ;;
+    keepalive)       echo 7 ;;
+    fisher)          echo 8 ;;
+    kcp)             echo 9 ;;
+    kcp-fec)         echo 10 ;;
+    kcp-obfs)        echo 11 ;;
+    kcp-tls)         echo 12 ;;
+    gns)             echo 13 ;;
+    gns-obfs)        echo 14 ;;
+    enet)            echo 15 ;;
+    quic)            echo 16 ;;
+    stripe)          echo 17 ;;
+    stripe-tls)      echo 18 ;;
+    halfduplex)      echo 19 ;;
+    halfduplex-quic) echo 20 ;;
+    bgp4)            echo 21 ;;
+    obfs)            echo 22 ;;
+    encryption)      echo 23 ;;
+    encryption-aes)  echo 24 ;;
+    tls)             echo 25 ;;
+    tls-frag)        echo 26 ;;
+    ws)              echo 27 ;;
+    wss)             echo 28 ;;
+    http2)           echo 29 ;;
+    http-split)      echo 30 ;;
+    rtmp)            echo 31 ;;
+    rtmps)           echo 32 ;;
+    reality)         echo 33 ;;
     *)               echo 1 ;;
   esac
 }
@@ -692,12 +707,13 @@ responder_carrier_nodes() { # t udn wl transport target_node
   ws_path_esc=$(json_escape "${WS_PATH:-/ws}")
   dns_strat=$( [[ ${IPV6:-1} == 0 ]] && echo "only-ipv4" || echo "prefer-ipv4" )
 
-  local tcp_buf='"nodelay": true, "large-send-buffer": true, "large-recv-buffer": true'
-  local udp_buf='"large-send-buffer": true, "large-recv-buffer": true'
-  # Tuned KCP: congestion control enabled, instant ACK flush, 50ms minrto, auto send-buffer-limit, 1360 MTU (zero frag)
-  local kcp_opt='"kcp-nodelay": true, "kcp-interval-ms": 10, "kcp-resend": 2, "kcp-no-congestion-control": false, "kcp-send-window": 1024, "kcp-recv-window": 1024, "kcp-initial-cwnd": 128, "kcp-rx-minrto-ms": 50, "kcp-ack-batch": 1, "kcp-send-buffer-limit": 0, "send-mtu": 1360'
-  local gns_opt="\"send-mtu\": 1360, \"send-rate\": ${GNS_RATE:-16777216}, \"nagle-time-us\": 1000, \"send-buffer-limit\": 4194304, \"receive-buffer-limit\": 16777216, \"carrier-queue-limit\": 2048"
-  local enet_opt='"send-mtu": 1360, "incoming-bandwidth": 0, "outgoing-bandwidth": 0, "send-buffer-limit": 4194304, "receive-buffer-limit": 8388608, "carrier-queue-limit": 2048'
+  local large_buf; large_buf=$(sock_large_buf_val)
+  local tcp_buf="\"nodelay\": true, \"large-send-buffer\": $large_buf, \"large-recv-buffer\": $large_buf"
+  local udp_buf="\"large-send-buffer\": $large_buf, \"large-recv-buffer\": $large_buf"
+  # Uncapped high-BDP KCP: 8192 window (~10.5 MiB in-flight/session), instant ACK, no cwnd collapse on upload jitter, 1360 MTU
+  local kcp_opt='"kcp-nodelay": true, "kcp-interval-ms": 10, "kcp-resend": 2, "kcp-no-congestion-control": true, "kcp-send-window": 8192, "kcp-recv-window": 8192, "kcp-initial-cwnd": 2048, "kcp-rx-minrto-ms": 50, "kcp-ack-batch": 1, "kcp-send-buffer-limit": 0, "send-mtu": 1360'
+  local gns_opt="\"send-mtu\": 1360, \"send-rate\": ${GNS_RATE:-104857600}, \"nagle-time-us\": 500, \"send-buffer-limit\": 8388608, \"receive-buffer-limit\": 33554432, \"carrier-queue-limit\": 8192"
+  local enet_opt='"send-mtu": 1360, "incoming-bandwidth": 0, "outgoing-bandwidth": 0, "send-buffer-limit": 16777216, "receive-buffer-limit": 33554432, "carrier-queue-limit": 8192'
   local quic_opt="\"cert-file\": \"$cert_esc\", \"key-file\": \"$key_esc\", \"protocol\": \"h3\", \"max-packet-size\": 1350, \"receive-window-bytes\": 16777216, \"max-buffered-bytes\": 67108864, \"max-buffered-buffers\": 8192, \"idle-timeout-ms\": 60000"
 
   case "$tr" in
@@ -896,7 +912,7 @@ EOF
     http2)
       cat <<EOF
     { "name": "http_s", "type": "HttpServer",
-      "settings": { "host": "$ws_esc", "path": "$ws_path_esc", "method": "POST", "http-version": 2, "http2-stream-window": 6291456, "http2-connection-window": 6291456 }, "next": "$target" },
+      "settings": { "host": "$ws_esc", "path": "$ws_path_esc", "method": "POST", "http-version": 2, "http2-data-limit": 67108864, "http2-stream-window": 67108864, "http2-connection-window": 134217728 }, "next": "$target" },
     { "name": "tls_s", "type": "TlsServer",
       "settings": { "cert-file": "$cert_esc", "key-file": "$key_esc", "select-alpns": ["h2"], "session-cache": "builtin", "session-tickets": true }, "next": "http_s" },
     { "name": "peer_in", "type": "TcpListener",
@@ -906,7 +922,7 @@ EOF
     http-split)
       cat <<EOF
     { "name": "http_s", "type": "HttpServer",
-      "settings": { "host": "$ws_esc", "path": "$ws_path_esc", "http-version": 1, "http1-mode": "split", "split": { "upload-method": "POST", "download-method": "GET", "id-placement": "query", "id-name": "sid", "direction-placement": "query", "direction-name": "part" } }, "next": "$target" },
+      "settings": { "host": "$ws_esc", "path": "$ws_path_esc", "http-version": 1, "http1-mode": "split", "no-split-upload-buffering-limit": true, "split": { "upload-method": "POST", "download-method": "GET", "id-placement": "query", "id-name": "sid", "direction-placement": "query", "direction-name": "part" } }, "next": "$target" },
     { "name": "tls_s", "type": "TlsServer",
       "settings": { "cert-file": "$cert_esc", "key-file": "$key_esc", "select-alpns": ["http/1.1"], "session-cache": "builtin", "session-tickets": true }, "next": "http_s" },
     { "name": "peer_in", "type": "TcpListener",
@@ -962,11 +978,12 @@ initiator_carrier_nodes() { # peer_ip t udn transport
   ws_path_esc=$(json_escape "${WS_PATH:-/ws}")
   sc=${STRIPE_CONNS:-8}
 
-  local tcp_out='"nodelay": true, "fastopen": true, "large-send-buffer": true, "large-recv-buffer": true'
-  local udp_out='"large-send-buffer": true, "large-recv-buffer": true'
-  local kcp_opt='"kcp-nodelay": true, "kcp-interval-ms": 10, "kcp-resend": 2, "kcp-no-congestion-control": false, "kcp-send-window": 1024, "kcp-recv-window": 1024, "kcp-initial-cwnd": 128, "kcp-rx-minrto-ms": 50, "kcp-ack-batch": 1, "kcp-send-buffer-limit": 0, "send-mtu": 1360'
-  local gns_opt="\"send-mtu\": 1360, \"send-rate\": ${GNS_RATE:-16777216}, \"nagle-time-us\": 1000, \"send-buffer-limit\": 4194304, \"receive-buffer-limit\": 16777216, \"carrier-queue-limit\": 2048"
-  local enet_opt='"send-mtu": 1360, "incoming-bandwidth": 0, "outgoing-bandwidth": 0, "send-buffer-limit": 4194304, "receive-buffer-limit": 8388608, "carrier-queue-limit": 2048'
+  local large_buf; large_buf=$(sock_large_buf_val)
+  local tcp_out="\"nodelay\": true, \"fastopen\": false, \"large-send-buffer\": $large_buf, \"large-recv-buffer\": $large_buf"
+  local udp_out="\"large-send-buffer\": $large_buf, \"large-recv-buffer\": $large_buf"
+  local kcp_opt='"kcp-nodelay": true, "kcp-interval-ms": 10, "kcp-resend": 2, "kcp-no-congestion-control": true, "kcp-send-window": 8192, "kcp-recv-window": 8192, "kcp-initial-cwnd": 2048, "kcp-rx-minrto-ms": 50, "kcp-ack-batch": 1, "kcp-send-buffer-limit": 0, "send-mtu": 1360'
+  local gns_opt="\"send-mtu\": 1360, \"send-rate\": ${GNS_RATE:-104857600}, \"nagle-time-us\": 500, \"send-buffer-limit\": 8388608, \"receive-buffer-limit\": 33554432, \"carrier-queue-limit\": 8192"
+  local enet_opt='"send-mtu": 1360, "incoming-bandwidth": 0, "outgoing-bandwidth": 0, "send-buffer-limit": 16777216, "receive-buffer-limit": 33554432, "carrier-queue-limit": 8192'
   local quic_opt="\"sni\": \"$quic_sni_esc\", \"verify\": false, \"protocol\": \"h3\", \"max-packet-size\": 1350, \"receive-window-bytes\": 16777216, \"max-buffered-bytes\": 67108864, \"max-buffered-buffers\": 8192, \"idle-timeout-ms\": 60000"
 
   local rtmp_host=$peer
@@ -1146,7 +1163,7 @@ EOF
     tls-frag)
       cat <<EOF
     { "name": "peer_tx", "type": "TlsClient",
-      "settings": { "sni": "$quic_sni_esc", "verify": false, "alpns": ["h2", "http/1.1"], "fragment": { "mode": "counter", "count": 1, "tls-hello-fragment": true, "tls-hello-timeout-ms": 1000, "cuts": [[24, 2, 100], [64, 2, 100]] } }, "next": "peer_sock" },
+      "settings": { "sni": "$quic_sni_esc", "verify": false, "alpns": ["h2", "http/1.1"], "fragment": { "mode": "counter", "count": 1, "tls-hello-fragment": true, "tls-hello-timeout-ms": 1000, "cuts": [[24, 1, 20], [64, 1, 20]] } }, "next": "peer_sock" },
     { "name": "peer_sock", "type": "TcpConnector",
       "settings": { "address": "$peer", "port": $t, $tcp_out } }
 EOF
@@ -1172,7 +1189,7 @@ EOF
     http2)
       cat <<EOF
     { "name": "peer_tx", "type": "HttpClient",
-      "settings": { "host": "$ws_esc", "path": "$ws_path_esc", "scheme": "https", "port": 443, "method": "POST", "http-version": 2, "http2-stream-window": 6291456, "http2-connection-window": 15728640 }, "next": "tls_c" },
+      "settings": { "host": "$ws_esc", "path": "$ws_path_esc", "scheme": "https", "port": 443, "method": "POST", "http-version": 2, "http2-data-limit": 67108864, "http2-stream-window": 67108864, "http2-connection-window": 134217728 }, "next": "tls_c" },
     { "name": "tls_c", "type": "TlsClient",
       "settings": { "sni": "$ws_esc", "verify": false, "alpns": ["h2"] }, "next": "peer_sock" },
     { "name": "peer_sock", "type": "TcpConnector",
@@ -1246,12 +1263,13 @@ cfg_rev_server_tcp_smart() { # tag tunnel_port peer_ip transport use_mux use_hea
   local carrier_nodes
   carrier_nodes=$(responder_carrier_nodes "$t" "$udn" "$wl" "$tr" "$rev_entry")
 
+  local large_buf; large_buf=$(sock_large_buf_val)
   cat <<EOF
 {
   "name": "iran_reverse_tcp_$tag",
   "nodes": [
     { "name": "users_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $port_expr, "nodelay": true, "large-send-buffer": true, "large-recv-buffer": true }, "next": "$user_next" },
+      "settings": { "address": "$LISTEN_ADDR", "port": $port_expr, "nodelay": true, "large-send-buffer": $large_buf, "large-recv-buffer": $large_buf }, "next": "$user_next" },
 ${hdr_node}    { "name": "bridge2", "type": "Bridge", "settings": { "pair": "bridge1" } },
     { "name": "bridge1", "type": "Bridge", "settings": { "pair": "bridge2" } },
     { "name": "reverse_server", "type": "ReverseServer", "settings": {}, "next": "bridge1" },
@@ -1263,9 +1281,14 @@ EOF
 
 cfg_rev_client_tcp_smart() { # tag tunnel_port iran_ip transport use_mux use_header single_port mux_conns udn
   local tag=$1 t=$2 iran=$3 tr=$4 use_mux=$5 use_hdr=$6 single_p=$7 mux_conns=$8 udn=$9
-  local out_port bridge1_next="core_out" hdr_node="" rev_next="peer_tx" mux_node="" min_u=$MIN_UNUSED
+  local out_port bridge1_next="core_out" hdr_node="" rev_next="peer_tx" mux_node="" min_u=$MIN_UNUSED rev_timeout_json=""
+  local large_buf; large_buf=$(sock_large_buf_val)
 
   [[ $tr == preconnect ]] && (( min_u < 16 )) && min_u=16
+  if [[ $tr == tcp ]]; then
+    (( min_u < 32 )) && min_u=32
+    rev_timeout_json=', "unused-timeout-ms": 60000'
+  fi
 
   if (( use_hdr )); then
     out_port="\"dest_context->port\""
@@ -1288,10 +1311,10 @@ cfg_rev_client_tcp_smart() { # tag tunnel_port iran_ip transport use_mux use_hea
   "name": "kharej_reverse_tcp_$tag",
   "nodes": [
     { "name": "core_out", "type": "TcpConnector",
-      "settings": { "nodelay": true, "address": "127.0.0.1", "port": $out_port, "large-send-buffer": true, "large-recv-buffer": true } },
+      "settings": { "nodelay": true, "address": "127.0.0.1", "port": $out_port, "large-send-buffer": $large_buf, "large-recv-buffer": $large_buf } },
 ${hdr_node}    { "name": "bridge1", "type": "Bridge", "settings": { "pair": "bridge2" }, "next": "$bridge1_next" },
     { "name": "bridge2", "type": "Bridge", "settings": { "pair": "bridge1" }, "next": "reverse_client" },
-    { "name": "reverse_client", "type": "ReverseClient", "settings": { "minimum-unused": $min_u }, "next": "$rev_next" },
+    { "name": "reverse_client", "type": "ReverseClient", "settings": { "minimum-unused": $min_u$rev_timeout_json }, "next": "$rev_next" },
 ${mux_node}${carrier_nodes}
   ]
 }
@@ -1301,6 +1324,7 @@ EOF
 cfg_dir_server_tcp_smart() { # tag tunnel_port kharej_ip transport use_mux use_header mux_conns udn ports...
   local tag=$1 t=$2 kh=$3 tr=$4 use_mux=$5 use_hdr=$6 mux_conns=$7 udn=$8; shift 8
   local port_expr user_next mid_nodes="" engine_node="peer_tx"
+  local large_buf; large_buf=$(sock_large_buf_val)
   port_expr=$(json_port_expr "$@")
 
   if (( use_mux )); then
@@ -1309,6 +1333,9 @@ cfg_dir_server_tcp_smart() { # tag tunnel_port kharej_ip transport use_mux use_h
   elif [[ $tr == preconnect ]]; then
     engine_node="pre_c"
     mid_nodes+="    { \"name\": \"pre_c\", \"type\": \"PreConnectClient\", \"settings\": { \"minimum-unused\": 8, \"unused-timeout-ms\": 15000 }, \"next\": \"peer_tx\" },"$'\n'
+  elif [[ $tr == tcp ]]; then
+    engine_node="pre_c"
+    mid_nodes+="    { \"name\": \"pre_c\", \"type\": \"PreConnectClient\", \"settings\": { \"minimum-unused\": 32, \"unused-timeout-ms\": 60000 }, \"next\": \"peer_tx\" },"$'\n'
   fi
 
   if (( use_hdr )); then
@@ -1326,7 +1353,7 @@ cfg_dir_server_tcp_smart() { # tag tunnel_port kharej_ip transport use_mux use_h
   "name": "iran_direct_tcp_$tag",
   "nodes": [
     { "name": "users_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $port_expr, "nodelay": true, "large-send-buffer": true, "large-recv-buffer": true }, "next": "$user_next" },
+      "settings": { "address": "$LISTEN_ADDR", "port": $port_expr, "nodelay": true, "large-send-buffer": $large_buf, "large-recv-buffer": $large_buf }, "next": "$user_next" },
 ${mid_nodes}${carrier_nodes}
   ]
 }
@@ -1336,6 +1363,7 @@ EOF
 cfg_dir_client_tcp_smart() { # tag tunnel_port iran_ip_opt transport use_mux use_header single_port udn
   local tag=$1 t=$2 peer=$3 tr=$4 use_mux=$5 use_hdr=$6 single_p=$7 udn=$8
   local wl="" out_port="\"dest_context->port\"" after_engine="core_out" mid_nodes="" target="core_out"
+  local large_buf; large_buf=$(sock_large_buf_val)
   wl=$(whitelist_json "$peer")
   (( use_hdr )) || out_port="$single_p"
 
@@ -1350,6 +1378,9 @@ cfg_dir_client_tcp_smart() { # tag tunnel_port iran_ip_opt transport use_mux use
   elif [[ $tr == preconnect ]]; then
     target="pre_s"
     mid_nodes+="    { \"name\": \"pre_s\", \"type\": \"PreConnectServer\", \"settings\": { \"initial-idle-timeout-ms\": 30000 }, \"next\": \"$after_engine\" },"$'\n'
+  elif [[ $tr == tcp ]]; then
+    target="pre_s"
+    mid_nodes+="    { \"name\": \"pre_s\", \"type\": \"PreConnectServer\", \"settings\": { \"initial-idle-timeout-ms\": 65000 }, \"next\": \"$after_engine\" },"$'\n'
   else
     target="$after_engine"
   fi
@@ -1362,7 +1393,7 @@ cfg_dir_client_tcp_smart() { # tag tunnel_port iran_ip_opt transport use_mux use
   "name": "kharej_direct_tcp_$tag",
   "nodes": [
     { "name": "core_out", "type": "TcpConnector",
-      "settings": { "nodelay": true, "address": "127.0.0.1", "port": $out_port, "large-send-buffer": true, "large-recv-buffer": true } },
+      "settings": { "nodelay": true, "address": "127.0.0.1", "port": $out_port, "large-send-buffer": $large_buf, "large-recv-buffer": $large_buf } },
 ${mid_nodes}${carrier_nodes}
   ]
 }
@@ -1373,6 +1404,7 @@ EOF
 cfg_rev_server_udp_smart() { # tag tunnel_port peer_ip transport use_mux use_header udn ports...
   local tag=$1 t=$2 peer=$3 tr=$4 use_mux=$5 use_hdr=$6 udn=$7; shift 7
   local port_expr wl="" u2t_next="bridge2" hdr_node="" mux_node="" rev_entry="reverse_server"
+  local large_buf; large_buf=$(sock_large_buf_val)
   port_expr=$(json_port_expr "$@")
   wl=$(whitelist_json "$peer")
 
@@ -1393,7 +1425,7 @@ cfg_rev_server_udp_smart() { # tag tunnel_port peer_ip transport use_mux use_hea
   "name": "iran_reverse_udp_$tag",
   "nodes": [
     { "name": "users_in_udp", "type": "UdpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $port_expr, "large-send-buffer": true, "large-recv-buffer": true }, "next": "udp_over_tcp" },
+      "settings": { "address": "$LISTEN_ADDR", "port": $port_expr, "large-send-buffer": $large_buf, "large-recv-buffer": $large_buf }, "next": "udp_over_tcp" },
     { "name": "udp_over_tcp", "type": "UdpOverTcpClient", "settings": {}, "next": "$u2t_next" },
 ${hdr_node}    { "name": "bridge2", "type": "Bridge", "settings": { "pair": "bridge1" } },
     { "name": "bridge1", "type": "Bridge", "settings": { "pair": "bridge2" } },
@@ -1407,7 +1439,9 @@ EOF
 cfg_rev_client_udp_smart() { # tag tunnel_port iran_ip transport use_mux use_header single_port mux_conns udn
   local tag=$1 t=$2 iran=$3 tr=$4 use_mux=$5 use_hdr=$6 single_p=$7 mux_conns=$8 udn=$9
   local out_port="$single_p" bridge1_next="udp_over_tcp" hdr_node="" rev_next="peer_tx" mux_node=""
+  local large_buf; large_buf=$(sock_large_buf_val)
   local min_udp=$(( MIN_UNUSED > 4 ? 4 : MIN_UNUSED ))
+  [[ $tr == tcp ]] && (( min_udp < 8 )) && min_udp=8
 
   if (( use_hdr )); then
     out_port="\"dest_context->port\""
@@ -1427,7 +1461,7 @@ cfg_rev_client_udp_smart() { # tag tunnel_port iran_ip transport use_mux use_hea
   "name": "kharej_reverse_udp_$tag",
   "nodes": [
     { "name": "core_out_udp", "type": "UdpConnector",
-      "settings": { "address": "127.0.0.1", "port": $out_port, "large-send-buffer": true, "large-recv-buffer": true } },
+      "settings": { "address": "127.0.0.1", "port": $out_port, "large-send-buffer": $large_buf, "large-recv-buffer": $large_buf } },
     { "name": "udp_over_tcp", "type": "UdpOverTcpServer", "settings": {}, "next": "core_out_udp" },
 ${hdr_node}    { "name": "bridge1", "type": "Bridge", "settings": { "pair": "bridge2" }, "next": "$bridge1_next" },
     { "name": "bridge2", "type": "Bridge", "settings": { "pair": "bridge1" }, "next": "reverse_client" },
@@ -1441,6 +1475,7 @@ EOF
 cfg_dir_server_udp_smart() { # tag tunnel_port kharej_ip transport use_mux use_header mux_conns udn ports...
   local tag=$1 t=$2 kh=$3 tr=$4 use_mux=$5 use_hdr=$6 mux_conns=$7 udn=$8; shift 8
   local port_expr u2t_next mid_nodes="" engine_node="peer_tx"
+  local large_buf; large_buf=$(sock_large_buf_val)
   port_expr=$(json_port_expr "$@")
 
   if (( use_mux )); then
@@ -1449,6 +1484,9 @@ cfg_dir_server_udp_smart() { # tag tunnel_port kharej_ip transport use_mux use_h
   elif [[ $tr == preconnect ]]; then
     engine_node="pre_c"
     mid_nodes+="    { \"name\": \"pre_c\", \"type\": \"PreConnectClient\", \"settings\": { \"minimum-unused\": 4, \"unused-timeout-ms\": 15000 }, \"next\": \"peer_tx\" },"$'\n'
+  elif [[ $tr == tcp ]]; then
+    engine_node="pre_c"
+    mid_nodes+="    { \"name\": \"pre_c\", \"type\": \"PreConnectClient\", \"settings\": { \"minimum-unused\": 8, \"unused-timeout-ms\": 60000 }, \"next\": \"peer_tx\" },"$'\n'
   fi
 
   if (( use_hdr )); then
@@ -1466,7 +1504,7 @@ cfg_dir_server_udp_smart() { # tag tunnel_port kharej_ip transport use_mux use_h
   "name": "iran_direct_udp_$tag",
   "nodes": [
     { "name": "users_in_udp", "type": "UdpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $port_expr, "large-send-buffer": true, "large-recv-buffer": true }, "next": "udp_over_tcp" },
+      "settings": { "address": "$LISTEN_ADDR", "port": $port_expr, "large-send-buffer": $large_buf, "large-recv-buffer": $large_buf }, "next": "udp_over_tcp" },
     { "name": "udp_over_tcp", "type": "UdpOverTcpClient", "settings": {}, "next": "$u2t_next" },
 ${mid_nodes}${carrier_nodes}
   ]
@@ -1477,6 +1515,7 @@ EOF
 cfg_dir_client_udp_smart() { # tag tunnel_port iran_ip_opt transport use_mux use_header single_port udn
   local tag=$1 t=$2 peer=$3 tr=$4 use_mux=$5 use_hdr=$6 single_p=$7 udn=$8
   local wl="" out_port="\"dest_context->port\"" after_engine="udp_over_tcp" mid_nodes="" target="udp_over_tcp"
+  local large_buf; large_buf=$(sock_large_buf_val)
   wl=$(whitelist_json "$peer")
   (( use_hdr )) || out_port="$single_p"
 
@@ -1491,6 +1530,9 @@ cfg_dir_client_udp_smart() { # tag tunnel_port iran_ip_opt transport use_mux use
   elif [[ $tr == preconnect ]]; then
     target="pre_s"
     mid_nodes+="    { \"name\": \"pre_s\", \"type\": \"PreConnectServer\", \"settings\": { \"initial-idle-timeout-ms\": 30000 }, \"next\": \"$after_engine\" },"$'\n'
+  elif [[ $tr == tcp ]]; then
+    target="pre_s"
+    mid_nodes+="    { \"name\": \"pre_s\", \"type\": \"PreConnectServer\", \"settings\": { \"initial-idle-timeout-ms\": 65000 }, \"next\": \"$after_engine\" },"$'\n'
   else
     target="$after_engine"
   fi
@@ -1503,7 +1545,7 @@ cfg_dir_client_udp_smart() { # tag tunnel_port iran_ip_opt transport use_mux use
   "name": "kharej_direct_udp_$tag",
   "nodes": [
     { "name": "core_out_udp", "type": "UdpConnector",
-      "settings": { "address": "127.0.0.1", "port": $out_port, "large-send-buffer": true, "large-recv-buffer": true } },
+      "settings": { "address": "127.0.0.1", "port": $out_port, "large-send-buffer": $large_buf, "large-recv-buffer": $large_buf } },
     { "name": "udp_over_tcp", "type": "UdpOverTcpServer", "settings": {}, "next": "core_out_udp" },
 ${mid_nodes}${carrier_nodes}
   ]
@@ -1514,14 +1556,15 @@ EOF
 # --- Direct Raw UDP (native per-port UDP for raw mode) ----------------
 cfg_dir_server_udp() {
   local p=$1 t=$2 kh=$3
+  local large_buf; large_buf=$(sock_large_buf_val)
   cat <<EOF
 {
   "name": "iran_direct_udp_$p",
   "nodes": [
     { "name": "users_in_udp", "type": "UdpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $p, "large-send-buffer": true, "large-recv-buffer": true }, "next": "kharej_out_udp" },
+      "settings": { "address": "$LISTEN_ADDR", "port": $p, "large-send-buffer": $large_buf, "large-recv-buffer": $large_buf }, "next": "kharej_out_udp" },
     { "name": "kharej_out_udp", "type": "UdpConnector",
-      "settings": { "address": "$kh", "port": $t, "large-send-buffer": true, "large-recv-buffer": true } }
+      "settings": { "address": "$kh", "port": $t, "large-send-buffer": $large_buf, "large-recv-buffer": $large_buf } }
   ]
 }
 EOF
@@ -1529,15 +1572,16 @@ EOF
 
 cfg_dir_client_udp() {
   local p=$1 t=$2 peer=$3 wl=""
+  local large_buf; large_buf=$(sock_large_buf_val)
   wl=$(whitelist_json "$peer")
   cat <<EOF
 {
   "name": "kharej_direct_udp_$p",
   "nodes": [
     { "name": "iran_in_udp", "type": "UdpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, "large-send-buffer": true, "large-recv-buffer": true$wl }, "next": "core_out_udp" },
+      "settings": { "address": "$LISTEN_ADDR", "port": $t, "large-send-buffer": $large_buf, "large-recv-buffer": $large_buf$wl }, "next": "core_out_udp" },
     { "name": "core_out_udp", "type": "UdpConnector",
-      "settings": { "address": "127.0.0.1", "port": $p, "large-send-buffer": true, "large-recv-buffer": true } }
+      "settings": { "address": "127.0.0.1", "port": $p, "large-send-buffer": $large_buf, "large-recv-buffer": $large_buf } }
   ]
 }
 EOF
@@ -1691,6 +1735,24 @@ open_firewall() { # proto port...
   fi
 }
 
+close_firewall() { # proto port...
+  local proto=$1; shift
+  (( $# > 0 )) || return 0
+  local r
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    while read -r r; do
+      [[ -n $r ]] && ufw delete allow "$r/$proto" >/dev/null 2>&1 || true
+    done < <(compress_port_ranges ":" "$@")
+    info "ufw: closed removed $proto ports: $(format_ports_preview "$@")"
+  elif command -v firewall-cmd >/dev/null 2>&1 && [[ $(firewall-cmd --state 2>/dev/null) == running ]]; then
+    while read -r r; do
+      [[ -n $r ]] && firewall-cmd --permanent --remove-port="$r/$proto" >/dev/null 2>&1 || true
+    done < <(compress_port_ranges "-" "$@")
+    firewall-cmd --reload >/dev/null 2>&1 || true
+    info "firewalld: closed removed $proto ports: $(format_ports_preview "$@")"
+  fi
+}
+
 check_ufw_ipv6() {
   [[ ${IPV6:-0} == 1 ]] || return 0
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
@@ -1728,9 +1790,10 @@ net.ipv6.bindv6only = 0
 # Prevent PMTU blackhole stalls
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_base_mss = 1024
-# Keep full cwnd after idle & avoid bufferbloat
+# Keep full cwnd after idle & avoid upload write stalls / bufferbloat
 net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_notsent_lowat = 131072
+net.ipv4.tcp_notsent_lowat = 4294967295
+net.ipv4.tcp_autocorking = 0
 net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_window_scaling = 1
 net.ipv4.tcp_sack = 1
@@ -1834,10 +1897,15 @@ optimize_existing() {
       TRANSPORT=raw
     fi
   fi
+  if [[ ( $TRANSPORT == gns || $TRANSPORT == gns-obfs ) && ${GNS_RATE:-104857600} -lt 104857600 ]]; then
+    if ask_yn "Current GNS send-rate ($GNS_RATE B/s) limits bandwidth. Set to uncapped max (104857600 B/s)?" y; then
+      GNS_RATE=104857600
+    fi
+  fi
+  tune_sysctl
   ensure_quic_cert "$ROLE" "$MODE" "$TRANSPORT" || return
   generate_configs "$ROLE" "$MODE" "$UDP" "$BASE" "$PEER" "$TRANSPORT"
   save_state "$ROLE"
-  tune_sysctl
   apply_firewall_rules "$ROLE" "$MODE" "$UDP"
   check_ufw_ipv6
   create_service
@@ -1876,10 +1944,15 @@ switch_protocol() {
     read_base_port "$BASE"
   fi
 
+  if [[ ( $TRANSPORT == gns || $TRANSPORT == gns-obfs ) && ${GNS_RATE:-104857600} -lt 104857600 ]]; then
+    if ask_yn "Current GNS send-rate ($GNS_RATE B/s) limits bandwidth. Set to uncapped max (104857600 B/s)?" y; then
+      GNS_RATE=104857600
+    fi
+  fi
+  tune_sysctl
   ensure_quic_cert "$ROLE" "$MODE" "$TRANSPORT" || return
   generate_configs "$ROLE" "$MODE" "$UDP" "$BASE" "$PEER" "$TRANSPORT"
   save_state "$ROLE"
-  tune_sysctl
   apply_firewall_rules "$ROLE" "$MODE" "$UDP"
   check_ufw_ipv6
   create_service
@@ -1911,15 +1984,15 @@ switch_protocol() {
 #  Protocol Benchmark Engine (Server <-> Client live speed + ping test)
 # ---------------------------------------------------------------------
 bench_all_protocols_list() {
-  echo "mux mux-credit mux-rotate preconnect raw keepalive fisher kcp kcp-fec kcp-obfs kcp-tls gns gns-obfs enet quic stripe stripe-tls halfduplex halfduplex-quic bgp4 obfs encryption encryption-aes tls tls-frag ws wss http2 http-split rtmp rtmps reality"
+  echo "mux mux-credit mux-rotate tcp preconnect raw keepalive fisher kcp kcp-fec kcp-obfs kcp-tls gns gns-obfs enet quic stripe stripe-tls halfduplex halfduplex-quic bgp4 obfs encryption encryption-aes tls tls-frag ws wss http2 http-split rtmp rtmps reality"
 }
 
 bench_quick_protocols_list() {
-  echo "mux mux-credit mux-rotate preconnect kcp kcp-fec gns-obfs quic stripe-tls halfduplex-quic encryption-aes tls-frag wss http2 http-split reality"
+  echo "mux mux-credit mux-rotate tcp preconnect kcp kcp-fec gns-obfs quic stripe-tls halfduplex-quic encryption-aes tls-frag wss http2 http-split reality"
 }
 
 bench_tcp_protocols_list() {
-  echo "mux mux-credit mux-rotate preconnect raw keepalive fisher stripe stripe-tls bgp4 obfs encryption encryption-aes tls tls-frag ws wss http2 http-split rtmp rtmps reality"
+  echo "mux mux-credit mux-rotate tcp preconnect raw keepalive fisher stripe stripe-tls bgp4 obfs encryption encryption-aes tls tls-frag ws wss http2 http-split rtmp rtmps reality"
 }
 
 bench_udp_protocols_list() {
@@ -1956,7 +2029,7 @@ bench_write_responder_configs() { # bench_dir bench_base sink_port peer_ip proto
   local orig_ww=$WW_DIR orig_secret=${PROTO_SECRET:-} orig_sni=${REALITY_SNI:-www.microsoft.com}
   local orig_qsni=${QUIC_SNI:-quic.waterwall.local} orig_sc=${STRIPE_CONNS:-8}
   local orig_obfs=${OBFS_KEY:-165} orig_ws=${WS_HOST:-www.cloudflare.com} orig_wsp=${WS_PATH:-/ws}
-  local orig_fec_d=${FEC_DATA:-10} orig_fec_p=${FEC_PARITY:-3} orig_gns=${GNS_RATE:-16777216} orig_fisher=${FISHER_TRIES:-3}
+  local orig_fec_d=${FEC_DATA:-10} orig_fec_p=${FEC_PARITY:-3} orig_gns=${GNS_RATE:-104857600} orig_fisher=${FISHER_TRIES:-3}
 
   # Preserve real certificate path before switching WW_DIR to $bdir!
   local CERT_FILE="$orig_ww/certs/quic.crt"
@@ -1969,7 +2042,7 @@ bench_write_responder_configs() { # bench_dir bench_base sink_port peer_ip proto
   FISHER_TRIES=3
   FEC_DATA=10
   FEC_PARITY=3
-  GNS_RATE=16777216
+  GNS_RATE=104857600
   OBFS_KEY=165
   WS_HOST="www.cloudflare.com"
   WS_PATH="/ws"
@@ -1992,9 +2065,9 @@ bench_write_responder_configs() { # bench_dir bench_base sink_port peer_ip proto
     if transport_uses_mux "$tr"; then
       target="mux_s"
       mid_nodes="    $(mux_server_node_json "mux_s" "sink_out" "$tr"),"$'\n'
-    elif [[ $tr == preconnect ]]; then
+    elif [[ $tr == preconnect || $tr == tcp ]]; then
       target="pre_s"
-      mid_nodes="    { \"name\": \"pre_s\", \"type\": \"PreConnectServer\", \"settings\": { \"initial-idle-timeout-ms\": 30000 }, \"next\": \"sink_out\" },"$'\n'
+      mid_nodes="    { \"name\": \"pre_s\", \"type\": \"PreConnectServer\", \"settings\": { \"initial-idle-timeout-ms\": 60000 }, \"next\": \"sink_out\" },"$'\n'
     fi
     carrier_nodes=$(responder_carrier_nodes "$tp" "$udn" "$wl" "$tr" "$target")
     cat > "$bdir/bench_${tr}.json" <<EOF
@@ -2002,7 +2075,7 @@ bench_write_responder_configs() { # bench_dir bench_base sink_port peer_ip proto
   "name": "bench_srv_${tr}",
   "nodes": [
     { "name": "sink_out", "type": "TcpConnector",
-      "settings": { "address": "127.0.0.1", "port": $sink_p, "nodelay": true, "large-send-buffer": true, "large-recv-buffer": true } },
+      "settings": { "address": "127.0.0.1", "port": $sink_p, "nodelay": true, "large-send-buffer": $(sock_large_buf_val), "large-recv-buffer": $(sock_large_buf_val) } },
 ${mid_nodes}${carrier_nodes}
   ]
 }
@@ -2033,7 +2106,7 @@ bench_write_initiator_config() { # dir tr peer tp udn local_port
   local orig_ww=$WW_DIR orig_secret=${PROTO_SECRET:-} orig_sni=${REALITY_SNI:-www.microsoft.com}
   local orig_qsni=${QUIC_SNI:-quic.waterwall.local} orig_sc=${STRIPE_CONNS:-8}
   local orig_obfs=${OBFS_KEY:-165} orig_ws=${WS_HOST:-www.cloudflare.com} orig_wsp=${WS_PATH:-/ws}
-  local orig_fec_d=${FEC_DATA:-10} orig_fec_p=${FEC_PARITY:-3} orig_gns=${GNS_RATE:-16777216} orig_fisher=${FISHER_TRIES:-3}
+  local orig_fec_d=${FEC_DATA:-10} orig_fec_p=${FEC_PARITY:-3} orig_gns=${GNS_RATE:-104857600} orig_fisher=${FISHER_TRIES:-3}
 
   PROTO_SECRET="BenchSecret2026"
   REALITY_SNI="www.microsoft.com"
@@ -2042,7 +2115,7 @@ bench_write_initiator_config() { # dir tr peer tp udn local_port
   FISHER_TRIES=3
   FEC_DATA=10
   FEC_PARITY=3
-  GNS_RATE=16777216
+  GNS_RATE=104857600
   OBFS_KEY=165
   WS_HOST="www.cloudflare.com"
   WS_PATH="/ws"
@@ -2058,9 +2131,9 @@ bench_write_initiator_config() { # dir tr peer tp udn local_port
   if transport_uses_mux "$tr"; then
     entry="mux_c"
     mid_nodes="    $(mux_client_node_json "mux_c" "peer_tx" "$mc" "$tr"),"$'\n'
-  elif [[ $tr == preconnect ]]; then
+  elif [[ $tr == preconnect || $tr == tcp ]]; then
     entry="pre_c"
-    mid_nodes="    { \"name\": \"pre_c\", \"type\": \"PreConnectClient\", \"settings\": { \"minimum-unused\": 2, \"unused-timeout-ms\": 15000 }, \"next\": \"peer_tx\" },"$'\n'
+    mid_nodes="    { \"name\": \"pre_c\", \"type\": \"PreConnectClient\", \"settings\": { \"minimum-unused\": 4, \"unused-timeout-ms\": 30000 }, \"next\": \"peer_tx\" },"$'\n'
   fi
   local carrier_nodes
   carrier_nodes=$(initiator_carrier_nodes "$peer" "$tp" "$udn" "$tr")
@@ -2070,7 +2143,7 @@ bench_write_initiator_config() { # dir tr peer tp udn local_port
   "name": "bench_cli_${tr}",
   "nodes": [
     { "name": "local_in", "type": "TcpListener",
-      "settings": { "address": "127.0.0.1", "port": $lp, "nodelay": true, "large-send-buffer": true, "large-recv-buffer": true }, "next": "$entry" },
+      "settings": { "address": "127.0.0.1", "port": $lp, "nodelay": true, "large-send-buffer": $(sock_large_buf_val), "large-recv-buffer": $(sock_large_buf_val) }, "next": "$entry" },
 ${mid_nodes}${carrier_nodes}
   ]
 }
@@ -2115,7 +2188,7 @@ bench_pick_local_port() { # [bench_base]
 import socket, sys
 bbase = int(sys.argv[1]) if len(sys.argv) > 1 else 34000
 for p in list(range(31000, 32000)) + list(range(41000, 42000)):
-    if bbase <= p <= bbase + 340:
+    if bbase <= p <= bbase + 350:
         continue
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
@@ -2131,7 +2204,7 @@ else:
         s.bind(('127.0.0.1', 0))
         p = s.getsockname()[1]
         s.close()
-        if not (bbase <= p <= bbase + 340):
+        if not (bbase <= p <= bbase + 350):
             print(p)
             break
     else:
@@ -2148,10 +2221,10 @@ import base64, socket, sys, threading, time
 port = int(sys.argv[1])
 rep_file = sys.argv[2]
 CHUNK = b'Z' * 65536
-ACK_STEP = 65536
-MIN_WIN = 262144       # 256 KiB floor: drains in <4s even on 500 Kbps links
-MAX_WIN = 8388608      # 8 MiB ceiling: saturates high-BDP gigabit links
-MAX_BYTES = 268435456  # 256 MiB safety cap per test
+ACK_STEP = 131072
+MIN_WIN = 2097152      # 2 MiB floor: avoids high-RTT ramp starvation on fast WANs
+MAX_WIN = 33554432     # 32 MiB ceiling: saturates multi-gigabit BDP links
+MAX_BYTES = 536870912  # 512 MiB safety cap per test
 
 def recv_line(conn, buf):
     while b'\n' not in buf:
@@ -2233,7 +2306,7 @@ def handle(conn):
                             elapsed = max(0.05, time.monotonic() - t0)
                             acked = state['acked']
                             bw = acked / elapsed if acked > 0 else 0.0
-                            win = max(MIN_WIN, min(MAX_WIN, int(bw * 0.25)))
+                            win = max(MIN_WIN, min(MAX_WIN, int(bw * 0.50)))
                             if (sent - acked) < win or (time.monotonic() - t0) >= max_s:
                                 break
                             lock.wait(timeout=0.05)
@@ -2303,10 +2376,10 @@ port = int(sys.argv[1])
 dur = float(sys.argv[2])
 CHUNK = b'U' * 65536
 HDR_CHUNK = f'C {len(CHUNK)}\n'.encode('ascii') + CHUNK
-ACK_STEP = 65536
-MIN_WIN = 262144
-MAX_WIN = 8388608
-MAX_BYTES = 268435456
+ACK_STEP = 131072
+MIN_WIN = 2097152
+MAX_WIN = 33554432
+MAX_BYTES = 536870912
 
 def dial_ready(timeout=8.0, wait_listen=5.0):
     deadline = time.monotonic() + wait_listen
@@ -2377,7 +2450,7 @@ try:
 
     # 2. Download Mbps (adaptive credit-ACKed stream)
     stage = 'DOWN'
-    s = dial_ready(timeout=max(15.0, dur + 12.0), wait_listen=2.0)
+    s = dial_ready(timeout=max(18.0, dur + 15.0), wait_listen=2.0)
     s.sendall(f'DOWN {MAX_BYTES} {dur:.2f}\n'.encode('ascii'))
     down_bytes = 0
     since_ack = 0
@@ -2408,7 +2481,7 @@ try:
 
     # 3. Upload Mbps (adaptive credit-ACKed stream)
     stage = 'UP'
-    s = dial_ready(timeout=max(15.0, dur + 12.0), wait_listen=2.0)
+    s = dial_ready(timeout=max(18.0, dur + 15.0), wait_listen=2.0)
     s.sendall(b'UP\n')
     lock = threading.Condition()
     state = {'acked': 0, 'up_ok': None, 'err': None}
@@ -2445,7 +2518,7 @@ try:
                 elapsed = max(0.05, time.monotonic() - t0)
                 acked = state['acked']
                 bw = acked / elapsed if acked > 0 else 0.0
-                win = max(MIN_WIN, min(MAX_WIN, int(bw * 0.25)))
+                win = max(MIN_WIN, min(MAX_WIN, int(bw * 0.50)))
                 if (sent - acked) < win or (time.monotonic() - t0) >= dur:
                     break
                 lock.wait(timeout=0.05)
@@ -2456,7 +2529,7 @@ try:
 
     s.sendall(b'E\n')
     with lock:
-        wait_deadline = time.monotonic() + max(12.0, dur + 10.0)
+        wait_deadline = time.monotonic() + max(15.0, dur + 15.0)
         while state['up_ok'] is None and state['err'] is None:
             rem = wait_deadline - time.monotonic()
             if rem <= 0:
@@ -2612,9 +2685,9 @@ benchmark_protocols() {
   if [[ $sc == 2 ]]; then
     echo
     echo -e "${BOLD}3) Select benchmark suite:${NC}"
-    echo "   1) Quick Recommended Suite (16 best fast/stealth/UDP protocols, ~45s)"
-    echo "   2) Full Suite (All 32 protocols, ~100s)"
-    echo "   3) TCP-only Suite (22 TCP/TLS/HTTP/Reality protocols)"
+    echo "   1) Quick Recommended Suite (17 best fast/stealth/UDP protocols, ~50s)"
+    echo "   2) Full Suite (All 33 protocols, ~105s)"
+    echo "   3) TCP-only Suite (23 TCP/TLS/HTTP/Reality protocols)"
     echo "   4) UDP-only Suite (8 KCP/GNS/ENet/QUIC protocols)"
     read -rp "Select [1]: " suite_choice
   fi
@@ -2625,7 +2698,7 @@ benchmark_protocols() {
     *) suite_protos=$(bench_quick_protocols_list) ;;
   esac
 
-  ask "Benchmark base port (range BASE..BASE+330)" "${BENCH_BASE:-34000}"
+  ask "Benchmark base port (range BASE..BASE+340)" "${BENCH_BASE:-34000}"
   if ! valid_port "$REPLY" || (( 10#$REPLY > 65000 )); then
     err "Invalid benchmark base port (must be 1..65000)."
     ROLE=$orig_ROLE; MODE=$orig_MODE; TRANSPORT=$orig_TR; PEER=$orig_PEER
@@ -2640,7 +2713,7 @@ benchmark_protocols() {
   local avail_protos=() tr
   if [[ $sc == 1 ]]; then
     ensure_quic_cert server reverse quic 1 >/dev/null 2>&1 || true
-    # Responder always listens for ALL 32 protocols so any Runner suite works seamlessly!
+    # Responder always listens for ALL 33 protocols so any Runner suite works seamlessly!
     for tr in $(bench_all_protocols_list); do
       if transport_uses_cert "$tr" && [[ ! -s $WW_DIR/certs/quic.crt ]]; then
         continue
@@ -2663,8 +2736,8 @@ benchmark_protocols() {
     [[ -n $sink_pid ]] && kill -9 "$sink_pid" 2>/dev/null || true
     rm -rf "$bdir"
     if [[ $sc == 1 ]]; then
-      bench_close_range_fw tcp "$((bbase + 10))" "$((bbase + 330))"
-      bench_close_range_fw udp "$((bbase + 10))" "$((bbase + 330))"
+      bench_close_range_fw tcp "$((bbase + 10))" "$((bbase + 340))"
+      bench_close_range_fw udp "$((bbase + 10))" "$((bbase + 340))"
     fi
     if (( was_active )) && [[ -f $STATE_FILE ]]; then
       systemctl start "$SERVICE_NAME" 2>/dev/null || true
@@ -2685,8 +2758,8 @@ benchmark_protocols() {
 
     (( was_active )) && { info "Pausing active tunnel for clean bandwidth test..."; systemctl stop "$SERVICE_NAME" 2>/dev/null || true; }
     tune_sysctl
-    bench_open_range_fw tcp "$((bbase + 10))" "$((bbase + 330))"
-    bench_open_range_fw udp "$((bbase + 10))" "$((bbase + 330))"
+    bench_open_range_fw tcp "$((bbase + 10))" "$((bbase + 340))"
+    bench_open_range_fw udp "$((bbase + 10))" "$((bbase + 340))"
 
     local sink_p=$((bbase + 2)) rep_file="$WW_DIR/last_benchmark.txt"
     rm -f "$rep_file"
@@ -2710,7 +2783,7 @@ benchmark_protocols() {
     sleep 1.2
 
     if kill -0 "$ww_pid" 2>/dev/null; then
-      ok "Benchmark Responder listening for ${#avail_protos[@]} protocols (ports $((bbase+10))..$((bbase + 330)))."
+      ok "Benchmark Responder listening for ${#avail_protos[@]} protocols (ports $((bbase+10))..$((bbase + 340)))."
       info "Now choose Option 7 -> 'Runner' on the OTHER server."
       info "Results will appear here automatically when finished (type 'q' + Enter to abort early)."
       # Drain any buffered stdin before waiting
@@ -2825,7 +2898,7 @@ benchmark_protocols() {
       report_txt+=" -> Lowest Ping alternative: $best_low_ping_tr (${best_low_ping_ms} ms)"$'\n'
     fi
   else
-    report_txt+=$'\n'"NO PROTOCOL SUCCEEDED. Check Peer IP ($PEER), firewall ports $((bbase+10))..$((bbase+330)), or Responder status."$'\n'
+    report_txt+=$'\n'"NO PROTOCOL SUCCEEDED. Check Peer IP ($PEER), firewall ports $((bbase+10))..$((bbase+340)), or Responder status."$'\n'
   fi
 
   clear
@@ -2902,78 +2975,80 @@ choose_transport() { # [default_choice]
   local def=${1:-1}
   echo
   echo -e "${BOLD}Tunnel protocol / transport ($MODE mode):${NC}"
-  echo -e "${CYAN} -- TCP Pool & Zero-HOL Core --${NC}"
-  echo "   1) mux              - Mux (Reactive TCP pool + Linux splice, fastest throughput) [recommended]"
+  echo -e "${CYAN} -- TCP Pool, Plain Fast TCP & Zero-HOL Core --${NC}"
+  echo "   1) mux              - Mux (Reactive TCP pool + Linux splice, fastest multi-stream)"
   echo "   2) mux-credit       - Credit Mux + Adaptive Window (anti-bufferbloat, best multi-user)"
   echo "   3) mux-rotate       - Mux Rotate (20s flow refresh + Credit; defeats per-flow throttling)"
-  echo "   4) preconnect       - PreConnect Fast-Pool (1:1 warm sockets, zero HOL blocking)"
-  echo "   5) raw              - Raw (1:1 plain TCP + native UDP, server-speaks-first safe)"
-  echo "   6) keepalive        - KeepAlive TCP (1:1 + 10s dead-link watchdog)"
-  echo "   7) fisher           - ConnectionFisher + Mux (races parallel TCP paths, keeps fastest)"
+  echo "   4) tcp              - Plain Fast TCP (0-RTT PreConnect, no encryption & no Mux overhead) [low-latency]"
+  echo "   5) preconnect       - PreConnect Fast-Pool (warm 1:1 sockets, zero HOL blocking)"
+  echo "   6) raw              - Raw (1:1 plain TCP + native UDP, server-speaks-first safe)"
+  echo "   7) keepalive        - KeepAlive TCP (1:1 + 10s dead-link watchdog)"
+  echo "   8) fisher           - ConnectionFisher + Mux (races parallel TCP paths, keeps fastest)"
   echo -e "${CYAN} -- Reliable UDP & Anti-Packet-Loss --${NC}"
-  echo "   8) kcp              - KCP (Tuned congestion control, 0-delay ACK, 1360 MTU + Mux)"
-  echo "   9) kcp-fec          - KCP + Reed-Solomon FEC (recovers packet loss without retransmit + Mux)"
-  echo "  10) kcp-obfs         - KCP + XOR Obfuscation (anti-UDP DPI + Mux)"
-  echo "  11) kcp-tls          - KCP + TLS 1.3 (encrypted reliable UDP + Mux)"
-  echo "  12) gns              - GNS (Valve AES-256-GCM UDP, rate-tuned + Mux)"
-  echo "  13) gns-obfs         - GNS + XOR Obfuscation (fixes 0-pad UDP DPI drops + Mux)"
-  echo "  14) enet             - ENet (Lightweight reliable UDP 1.3 + Mux)"
-  echo "  15) quic             - QUIC v1 (TLS 1.3 + BBRv2 UDP + Credit Mux)"
+  echo "   9) kcp              - KCP (Uncapped window, 0-delay ACK, 1360 MTU + Mux)"
+  echo "  10) kcp-fec          - KCP + Reed-Solomon FEC (recovers packet loss without retransmit + Mux)"
+  echo "  11) kcp-obfs         - KCP + XOR Obfuscation (anti-UDP DPI + Mux)"
+  echo "  12) kcp-tls          - KCP + TLS 1.3 (encrypted reliable UDP + Mux)"
+  echo "  13) gns              - GNS (Valve AES-256-GCM UDP uncapped + Mux)"
+  echo "  14) gns-obfs         - GNS + XOR Obfuscation uncapped (fixes 0-pad UDP DPI drops + Mux)"
+  echo "  15) enet             - ENet (Lightweight reliable UDP 1.3 uncapped + Mux)"
+  echo "  16) quic             - QUIC v1 (TLS 1.3 + BBRv2 UDP + Credit Mux)"
   echo -e "${CYAN} -- Multi-Connection Striping & Split Paths --${NC}"
-  echo "  16) stripe           - ConnectionStripe (N parallel TCP sockets + Mux)"
-  echo "  17) stripe-tls       - ConnectionStripe + TLS 1.3 (N parallel encrypted TLS + Mux)"
-  echo "  18) halfduplex       - HalfDuplex (TCP upload + KCP/UDP download + Mux)"
-  echo "  19) halfduplex-quic  - HalfDuplex (TLS 1.3 upload + QUIC/BBRv2 download + Credit Mux)"
+  echo "  17) stripe           - ConnectionStripe (N parallel TCP sockets + Mux)"
+  echo "  18) stripe-tls       - ConnectionStripe + TLS 1.3 (N parallel encrypted TLS + Mux)"
+  echo "  19) halfduplex       - HalfDuplex (TCP upload + KCP/UDP download + Mux)"
+  echo "  20) halfduplex-quic  - HalfDuplex (TLS 1.3 upload + QUIC/BBRv2 download + Credit Mux)"
   echo -e "${CYAN} -- Stealth, Encryption & Anti-DPI --${NC}"
-  echo "  20) bgp4             - BGP4 (BGP-like TCP camouflage + Mux)"
-  echo "  21) obfs             - Obfuscator (XOR + TLS record headers + Mux)"
-  echo "  22) encryption       - Encryption (ChaCha20-Poly1305 AEAD + Mux)"
-  echo "  23) encryption-aes   - Encryption (AES-256-GCM hardware-accelerated AEAD + Mux)"
-  echo "  24) tls              - TLS 1.3 (Chrome fingerprint + session tickets + Mux)"
-  echo "  25) tls-frag         - TLS 1.3 + ClientHello Fragment (anti-SNI DPI + Mux)"
-  echo "  26) ws               - WebSocket (HTTP/1.1 WS framing + Mux)"
-  echo "  27) wss              - WebSocket + TLS 1.3 (WSS + Mux)"
-  echo "  28) http2            - HTTP/2 + TLS 1.3 (Chrome h2 framing + Mux)"
-  echo "  29) http-split       - HTTP/1.1 Split + TLS 1.3 (POST up / GET dn + Mux)"
-  echo "  30) rtmp             - RTMP (Media stream camouflage + Mux)"
-  echo "  31) rtmps            - RTMPS (RTMP inside TLS 1.3 + Mux)"
-  echo "  32) reality          - Reality v2 (Cover-site TLS 1.3 handshake + AEAD + Mux)"
+  echo "  21) bgp4             - BGP4 (BGP-like TCP camouflage + Mux)"
+  echo "  22) obfs             - Obfuscator (XOR + TLS record headers + Mux)"
+  echo "  23) encryption       - Encryption (ChaCha20-Poly1305 AEAD + Mux)"
+  echo "  24) encryption-aes   - Encryption (AES-256-GCM hardware-accelerated AEAD + Mux)"
+  echo "  25) tls              - TLS 1.3 (Chrome fingerprint + session tickets + Mux)"
+  echo "  26) tls-frag         - TLS 1.3 + ClientHello Fragment (anti-SNI DPI + Mux)"
+  echo "  27) ws               - WebSocket (HTTP/1.1 WS framing + Mux)"
+  echo "  28) wss              - WebSocket + TLS 1.3 (WSS + Mux)"
+  echo "  29) http2            - HTTP/2 + TLS 1.3 (Chrome h2 uncapped + Mux)"
+  echo "  30) http-split       - HTTP/1.1 Split + TLS 1.3 (POST up / GET dn + Mux)"
+  echo "  31) rtmp             - RTMP (Media stream camouflage + Mux)"
+  echo "  32) rtmps            - RTMPS (RTMP inside TLS 1.3 + Mux)"
+  echo "  33) reality          - Reality v2 (Cover-site TLS 1.3 handshake + AEAD + Mux)"
   local c; read -rp "Select number or name [$def]: " c
   c=${c:-$def}
   case "$c" in
-    1|mux)             TRANSPORT=mux ;;
-    2|mux-credit)      TRANSPORT=mux-credit ;;
-    3|mux-rotate)      TRANSPORT=mux-rotate ;;
-    4|preconnect)      TRANSPORT=preconnect ;;
-    5|raw)             TRANSPORT=raw ;;
-    6|keepalive)       TRANSPORT=keepalive ;;
-    7|fisher)          TRANSPORT=fisher ;;
-    8|kcp)             TRANSPORT=kcp ;;
-    9|kcp-fec)         TRANSPORT=kcp-fec ;;
-    10|kcp-obfs)       TRANSPORT=kcp-obfs ;;
-    11|kcp-tls)        TRANSPORT=kcp-tls ;;
-    12|gns)            TRANSPORT=gns ;;
-    13|gns-obfs)       TRANSPORT=gns-obfs ;;
-    14|enet)           TRANSPORT=enet ;;
-    15|quic)           TRANSPORT=quic ;;
-    16|stripe)         TRANSPORT=stripe ;;
-    17|stripe-tls)     TRANSPORT=stripe-tls ;;
-    18|halfduplex)     TRANSPORT=halfduplex ;;
-    19|halfduplex-quic) TRANSPORT=halfduplex-quic ;;
-    20|bgp4)           TRANSPORT=bgp4 ;;
-    21|obfs)           TRANSPORT=obfs ;;
-    22|encryption)     TRANSPORT=encryption ;;
-    23|encryption-aes) TRANSPORT=encryption-aes ;;
-    24|tls)            TRANSPORT=tls ;;
-    25|tls-frag)       TRANSPORT=tls-frag ;;
-    26|ws)             TRANSPORT=ws ;;
-    27|wss)            TRANSPORT=wss ;;
-    28|http2)          TRANSPORT=http2 ;;
-    29|http-split)     TRANSPORT=http-split ;;
-    30|rtmp)           TRANSPORT=rtmp ;;
-    31|rtmps)          TRANSPORT=rtmps ;;
-    32|reality)        TRANSPORT=reality ;;
-    *)                 TRANSPORT=mux ;;
+    1|mux)              TRANSPORT=mux ;;
+    2|mux-credit)       TRANSPORT=mux-credit ;;
+    3|mux-rotate)       TRANSPORT=mux-rotate ;;
+    4|tcp)              TRANSPORT=tcp ;;
+    5|preconnect)       TRANSPORT=preconnect ;;
+    6|raw)              TRANSPORT=raw ;;
+    7|keepalive)        TRANSPORT=keepalive ;;
+    8|fisher)           TRANSPORT=fisher ;;
+    9|kcp)              TRANSPORT=kcp ;;
+    10|kcp-fec)         TRANSPORT=kcp-fec ;;
+    11|kcp-obfs)        TRANSPORT=kcp-obfs ;;
+    12|kcp-tls)         TRANSPORT=kcp-tls ;;
+    13|gns)             TRANSPORT=gns ;;
+    14|gns-obfs)        TRANSPORT=gns-obfs ;;
+    15|enet)            TRANSPORT=enet ;;
+    16|quic)            TRANSPORT=quic ;;
+    17|stripe)          TRANSPORT=stripe ;;
+    18|stripe-tls)      TRANSPORT=stripe-tls ;;
+    19|halfduplex)      TRANSPORT=halfduplex ;;
+    20|halfduplex-quic) TRANSPORT=halfduplex-quic ;;
+    21|bgp4)            TRANSPORT=bgp4 ;;
+    22|obfs)            TRANSPORT=obfs ;;
+    23|encryption)      TRANSPORT=encryption ;;
+    24|encryption-aes)  TRANSPORT=encryption-aes ;;
+    25|tls)             TRANSPORT=tls ;;
+    26|tls-frag)        TRANSPORT=tls-frag ;;
+    27|ws)              TRANSPORT=ws ;;
+    28|wss)             TRANSPORT=wss ;;
+    29|http2)           TRANSPORT=http2 ;;
+    30|http-split)      TRANSPORT=http-split ;;
+    31|rtmp)            TRANSPORT=rtmp ;;
+    32|rtmps)           TRANSPORT=rtmps ;;
+    33|reality)         TRANSPORT=reality ;;
+    *)                  TRANSPORT=mux ;;
   esac
 }
 
@@ -3039,7 +3114,7 @@ configure_transport_params() { # role mode transport
       ;;
     gns|gns-obfs)
       while true; do
-        ask "GNS send-rate bytes/sec per carrier (default 16777216 = ~134Mbps; max 104857600)" "${GNS_RATE:-16777216}"
+        ask "GNS max send-rate bytes/sec per carrier (default 104857600 = uncapped max)" "${GNS_RATE:-104857600}"
         if [[ $REPLY =~ ^[0-9]+$ ]] && (( 10#$REPLY >= 65536 && 10#$REPLY <= 104857600 )); then
           GNS_RATE=$((10#$REPLY))
           break
@@ -3189,7 +3264,7 @@ save_state() {
     printf 'FISHER_TRIES=%q\n' "${FISHER_TRIES:-3}"
     printf 'FEC_DATA=%q\n' "${FEC_DATA:-10}"
     printf 'FEC_PARITY=%q\n' "${FEC_PARITY:-3}"
-    printf 'GNS_RATE=%q\n' "${GNS_RATE:-16777216}"
+    printf 'GNS_RATE=%q\n' "${GNS_RATE:-104857600}"
     printf 'PROTO_SECRET=%q\n' "${PROTO_SECRET:-}"
     printf 'REALITY_SNI=%q\n' "${REALITY_SNI:-www.microsoft.com}"
     printf 'REALITY_PORT=%q\n' "${REALITY_PORT:-443}"
@@ -3211,7 +3286,7 @@ load_state() {
   FISHER_TRIES="${FISHER_TRIES:-3}"
   FEC_DATA="${FEC_DATA:-10}"
   FEC_PARITY="${FEC_PARITY:-3}"
-  GNS_RATE="${GNS_RATE:-16777216}"
+  GNS_RATE="${GNS_RATE:-104857600}"
   REALITY_SNI="${REALITY_SNI:-www.microsoft.com}"
   REALITY_PORT="${REALITY_PORT:-443}"
   QUIC_SNI="${QUIC_SNI:-quic.waterwall.local}"
@@ -3298,10 +3373,10 @@ install_server() {
 
   install_common_core || return
   ensure_quic_cert server "$MODE" "$TRANSPORT" || return
+  tune_sysctl
   systemctl stop "$SERVICE_NAME" 2>/dev/null || true
   generate_configs server "$MODE" "$UDP" "$BASE" "$PEER" "$TRANSPORT"
   save_state server
-  tune_sysctl
   apply_firewall_rules server "$MODE" "$UDP"
   check_ufw_ipv6
   create_service
@@ -3340,10 +3415,10 @@ install_client() {
 
   install_common_core || return
   ensure_quic_cert client "$MODE" "$TRANSPORT" || return
+  tune_sysctl
   systemctl stop "$SERVICE_NAME" 2>/dev/null || true
   generate_configs client "$MODE" "$UDP" "$BASE" "$PEER" "$TRANSPORT"
   save_state client
-  tune_sysctl
   apply_firewall_rules client "$MODE" "$UDP"
   check_ufw_ipv6
   create_service
@@ -3489,6 +3564,205 @@ uninstall_tunnel() {
 }
 
 # ---------------------------------------------------------------------
+#  Edit / Add / Remove Forwarded Ports (without reinstalling)
+# ---------------------------------------------------------------------
+edit_ports() {
+  clear; echo -e "${BOLD}=== Add / Edit Forwarded Ports (No Reinstall) ===${NC}"
+  if [[ ! -f $STATE_FILE ]]; then
+    warn "No tunnel installed. Run Install Server or Install Client first."
+    return
+  fi
+  load_state
+  local saved_ports=$PORTS old_udp=$UDP old_tr=${TRANSPORT:-mux}
+  parse_ports "$saved_ports" || { err "Saved ports are invalid."; return; }
+  local -a old_ports=("${PORTS[@]}") new_ports=() added_ports=() removed_ports=()
+  local changed=0 p q found
+
+  echo -e " Role            : ${GREEN}$ROLE$( [[ $ROLE == server ]] && echo ' (Iran)' || echo ' (Kharej)' )${NC}"
+  echo -e " Mode            : $MODE | Protocol: $(transport_label "$old_tr")"
+  echo -e " Base port       : $BASE"
+  echo -e " UDP forwarding  : $( [[ $UDP == 1 ]] && echo -e "${GREEN}enabled${NC}" || echo -e "${YELLOW}disabled${NC}" )"
+  echo -e " Current ports   : ${CYAN}${old_ports[*]}${NC} (${#old_ports[@]} port(s))"
+  echo
+  echo "  1) Add new port(s) or range (e.g. 2083, 8443-8445)"
+  echo "  2) Remove port(s) or range"
+  echo "  3) Replace full port list"
+  echo "  4) Toggle UDP forwarding (currently $( [[ $UDP == 1 ]] && echo enabled || echo disabled ))"
+  echo "  0) Back"
+  echo
+  local choice
+  read -rp "Select [1]: " choice
+  choice=${choice:-1}
+
+  case "$choice" in
+    1)
+      local raw_add
+      while true; do
+        ask "Port(s) to ADD (comma/range, max total $MAX_PORTS)" ""
+        [[ -n $REPLY ]] || { info "Cancelled."; return; }
+        raw_add=$REPLY
+        if parse_ports "$raw_add"; then
+          local -a req_add=("${PORTS[@]}")
+          new_ports=("${old_ports[@]}")
+          for p in "${req_add[@]}"; do
+            found=0
+            for q in "${new_ports[@]}"; do
+              if (( q == p )); then found=1; break; fi
+            done
+            if (( ! found )); then
+              (( ${#new_ports[@]} < MAX_PORTS )) || { err "Maximum $MAX_PORTS ports exceeded."; PORTS=("${old_ports[@]}"); return 1; }
+              new_ports+=("$p")
+              added_ports+=("$p")
+            fi
+          done
+          if (( ${#added_ports[@]} == 0 )); then
+            warn "All entered port(s) are already in the forwarded list."
+            PORTS=("${old_ports[@]}")
+            return
+          fi
+          PORTS=("${new_ports[@]}")
+          changed=1
+          break
+        fi
+        err "Invalid port specification."
+      done
+      ;;
+    2)
+      local raw_del
+      while true; do
+        ask "Port(s) to REMOVE (comma/range)" ""
+        [[ -n $REPLY ]] || { info "Cancelled."; return; }
+        raw_del=$REPLY
+        if parse_ports "$raw_del"; then
+          local -a req_del=("${PORTS[@]}")
+          new_ports=()
+          for q in "${old_ports[@]}"; do
+            found=0
+            for p in "${req_del[@]}"; do
+              if (( q == p )); then found=1; break; fi
+            done
+            if (( found )); then
+              removed_ports+=("$q")
+            else
+              new_ports+=("$q")
+            fi
+          done
+          if (( ${#removed_ports[@]} == 0 )); then
+            warn "None of the entered ports were present."
+            PORTS=("${old_ports[@]}")
+            return
+          fi
+          if (( ${#new_ports[@]} == 0 )); then
+            err "Cannot remove all ports (at least 1 forwarded port is required)."
+            PORTS=("${old_ports[@]}")
+            return
+          fi
+          PORTS=("${new_ports[@]}")
+          changed=1
+          break
+        fi
+        err "Invalid port specification."
+      done
+      ;;
+    3)
+      local raw_repl def_csv
+      def_csv=$(IFS=,; echo "${old_ports[*]}")
+      while true; do
+        ask "New complete port list (comma/range, e.g. 443,8080,8443)" "$def_csv"
+        raw_repl=${REPLY// /,}
+        if parse_ports "$raw_repl"; then
+          new_ports=("${PORTS[@]}")
+          for p in "${new_ports[@]}"; do
+            found=0; for q in "${old_ports[@]}"; do (( q == p )) && { found=1; break; }; done
+            (( found )) || added_ports+=("$p")
+          done
+          for q in "${old_ports[@]}"; do
+            found=0; for p in "${new_ports[@]}"; do (( q == p )) && { found=1; break; }; done
+            (( found )) || removed_ports+=("$q")
+          done
+          changed=1
+          break
+        fi
+        err "Invalid port list."
+      done
+      ;;
+    4)
+      if [[ $UDP == 1 ]]; then UDP=0; else UDP=1; fi
+      PORTS=("${old_ports[@]}")
+      changed=1
+      ;;
+    0|*)
+      return
+      ;;
+  esac
+
+  (( changed )) || return
+
+  # Check port conflicts on server for newly added ports or freshly enabled UDP
+  if [[ $ROLE == server ]]; then
+    local busy=0 check_list=()
+    if (( ${#added_ports[@]} > 0 )); then
+      check_list=("${added_ports[@]}")
+    elif [[ $old_udp == 0 && $UDP == 1 ]]; then
+      check_list=("${PORTS[@]}")
+    fi
+    for p in "${check_list[@]}"; do
+      if (( ${#added_ports[@]} > 0 )); then
+        port_in_use tcp "$p" && { warn "TCP port $p is already in use on this server."; busy=1; }
+      fi
+      [[ $UDP == 1 ]] && port_in_use udp "$p" && { warn "UDP port $p is already in use on this server."; busy=1; }
+    done
+    if (( busy )) && ! ask_yn "Continue anyway?" n; then
+      PORTS=("${old_ports[@]}")
+      UDP=$old_udp
+      return
+    fi
+  fi
+
+  # Re-check base port range / overlaps (especially important if raw count grew or new ports hit BASE)
+  local max_needed extra=0 n=${#PORTS[@]}
+  if [[ $old_tr == raw ]]; then
+    extra=$(( UDP == 1 && MODE == reverse ? 500 + n : n ))
+  else
+    case "$old_tr" in
+      halfduplex|halfduplex-quic) extra=$(( UDP == 1 ? 950 : 450 )) ;;
+      *) extra=$(( UDP == 1 ? 500 : 0 )) ;;
+    esac
+  fi
+  max_needed=$((BASE + extra))
+  if (( max_needed > 65535 )) || tunnel_port_overlaps_user_ports "$BASE" "$UDP" "$MODE" "$old_tr"; then
+    warn "Updated ports overlap or exceed range with current base port ($BASE). Choose a new base port."
+    read_base_port 20000
+  fi
+
+  if [[ $ROLE == server && ${#removed_ports[@]} -gt 0 ]]; then
+    if ask_yn "Remove firewall rules for deleted port(s) (${removed_ports[*]})?" y; then
+      close_firewall tcp "${removed_ports[@]}"
+      [[ $old_udp == 1 ]] && close_firewall udp "${removed_ports[@]}"
+    fi
+  fi
+
+  ensure_quic_cert "$ROLE" "$MODE" "$old_tr" || return
+  tune_sysctl
+  generate_configs "$ROLE" "$MODE" "$UDP" "$BASE" "$PEER" "$old_tr"
+  save_state "$ROLE"
+  apply_firewall_rules "$ROLE" "$MODE" "$UDP"
+  check_ufw_ipv6
+  create_service
+  sleep 2
+  if systemctl is-active --quiet "$SERVICE_NAME"; then
+    ok "Ports updated! Active forwarded ports: ${PORTS[*]} (UDP: $( [[ $UDP == 1 ]] && echo enabled || echo disabled ))"
+  else
+    err "Service failed to restart -> journalctl -u $SERVICE_NAME -n 50"
+  fi
+  if [[ $old_tr == raw ]] || [[ $UDP != "$old_udp" ]] || { (( ${#old_ports[@]} == 1 )) && (( ${#PORTS[@]} > 1 )); } || { (( ${#old_ports[@]} > 1 )) && (( ${#PORTS[@]} == 1 )); }; then
+    warn "IMPORTANT: Run Option 9 on the OTHER server too (single<->multi port, UDP toggle, or raw mode requires matching configs)!"
+  else
+    info "Multi-port HeaderServer on Kharej already forwards dynamic ports automatically; matching ports via Option 9 on Kharej is recommended."
+  fi
+}
+
+# ---------------------------------------------------------------------
 #  Menu
 # ---------------------------------------------------------------------
 main_menu() {
@@ -3508,9 +3782,10 @@ main_menu() {
     echo "  3) Status"
     echo "  4) Remove & Uninstall Tunnel"
     echo "  5) Optimize Existing Tunnel (speed & zero-loss tuning)"
-    echo "  6) Change Tunnel Protocol / Transport (32 protocols)"
+    echo "  6) Change Tunnel Protocol / Transport (33 protocols)"
     echo "  7) Test & Rank Protocols (Live Speed & Ping Benchmark)"
     echo "  8) Update WaterWall Core (latest release)"
+    echo "  9) Add / Edit Forwarded Ports (Iran / Client)"
     echo "  0) Exit"
     echo
     local c; read -rp "Select an option: " c
@@ -3523,6 +3798,7 @@ main_menu() {
       6) switch_protocol; pause ;;
       7) benchmark_protocols; pause ;;
       8) update_core; pause ;;
+      9) edit_ports; pause ;;
       0) exit 0 ;;
       *) err "Invalid option"; sleep 1 ;;
     esac
