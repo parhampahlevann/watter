@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =====================================================================
-#  WaterWall Tunnel Manager (Pro Edition)
+#  WaterWall Tunnel Manager (Pro Edition + BBRv3)
 #  Server = Iran (ports are forwarded here)  |  Client = Foreign (Kharej)
 #  Modes : Reverse (Kharej -> Iran)  |  Direct (Iran -> Kharej)
 #  Proto : TCP (+ optional UDP)
@@ -238,6 +238,58 @@ cpu_count() {
   n=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
   [[ $n =~ ^[1-9][0-9]*$ ]] || n=2
   echo "$n"
+}
+
+# ---------------------------------------------------------------------
+#  BBRv3 Detection & CPU psABI Level Helpers
+# ---------------------------------------------------------------------
+detect_bbr_version() {
+  local cc ver krel
+  cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
+  krel=$(uname -r 2>/dev/null || echo "")
+
+  if [[ $cc == "bbr3" ]]; then
+    echo "BBRv3 (bbr3)"
+    return 0
+  fi
+
+  if [[ $cc == "bbr" ]]; then
+    ver=$(modinfo -F version tcp_bbr 2>/dev/null || cat /sys/module/tcp_bbr/version 2>/dev/null || true)
+    if [[ $ver == 3* ]]; then
+      echo "BBRv3 (mod v${ver})"
+    elif [[ $krel == *xanmod* || $krel == *bbrv3* || $krel == *bbr3* ]]; then
+      echo "BBRv3 (XanMod ${krel})"
+    else
+      echo "BBRv1 (stock ${krel})"
+    fi
+    return 0
+  fi
+
+  echo "${cc} (${krel})"
+}
+
+# Pure-local x86-64 psABI level detector (returns 1, 2, or 3; v4 maps to v3 for XanMod)
+detect_x86_64_level() {
+  local flags f ok_l2=1 ok_l3=1
+  flags=$(awk -F: '/^flags[[:space:]]*:/ {print $2; exit}' /proc/cpuinfo 2>/dev/null)
+  [[ -n $flags ]] || { echo 1; return; }
+
+  for f in cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3; do
+    [[ " $flags " == *" $f "* ]] || { ok_l2=0; break; }
+  done
+  if (( ! ok_l2 )); then
+    echo 1
+    return
+  fi
+
+  for f in avx avx2 bmi1 bmi2 f16c fma movbe xsave; do
+    [[ " $flags " == *" $f "* ]] || { ok_l3=0; break; }
+  done
+  if (( ok_l3 )) && [[ " $flags " == *" abm "* || " $flags " == *" lzcnt "* ]]; then
+    echo 3
+  else
+    echo 2
+  fi
 }
 
 compute_mux_conns() {
@@ -1666,7 +1718,7 @@ generate_configs() {
 }
 
 # ---------------------------------------------------------------------
-#  systemd + firewall + sysctl
+#  systemd + firewall + sysctl + BBRv3
 # ---------------------------------------------------------------------
 create_service() {
   local extra_service=""
@@ -1764,15 +1816,25 @@ check_ufw_ipv6() {
 }
 
 tune_sysctl() {
+  local cc_algo="bbr" avail_cc="" def_iface=""
   if modprobe tcp_bbr 2>/dev/null || modinfo tcp_bbr >/dev/null 2>&1; then
     echo tcp_bbr > /etc/modules-load.d/waterwall-bbr.conf
   else
     rm -f /etc/modules-load.d/waterwall-bbr.conf
   fi
-  cat > /etc/sysctl.d/99-waterwall.conf <<'EOF'
-# ---- WaterWall speed & zero-loss tuning ----
+
+  avail_cc=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)
+  if [[ " $avail_cc " == *" bbr3 "* ]]; then
+    cc_algo="bbr3"
+  fi
+
+  cat > /etc/sysctl.d/99-waterwall.conf <<EOF
+# ---- WaterWall speed, BBRv3 & zero-loss tuning ----
 net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_congestion_control = ${cc_algo}
+# Safe ECN for BBRv3 (accept ECN from peers without breaking strict middleboxes)
+net.ipv4.tcp_ecn = 2
+net.ipv4.tcp_ecn_fallback = 1
 # High max buffers with safe per-socket defaults so Linux autotuning scales up to 64 MiB without OOM
 net.core.rmem_max = 67108864
 net.core.wmem_max = 67108864
@@ -1810,11 +1872,149 @@ net.ipv4.tcp_keepalive_intvl = 15
 net.ipv4.tcp_keepalive_probes = 4
 fs.file-max = 2097152
 EOF
+
   sysctl -e -p /etc/sysctl.d/99-waterwall.conf >/dev/null 2>&1 || sysctl --system >/dev/null 2>&1 || true
-  if [[ $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) == bbr ]]; then
-    ok "Speed tuning applied (BBR + fq active)."
+
+  # Apply fq live on default route interface so BBR pacing activates immediately
+  if command -v tc >/dev/null 2>&1 && command -v ip >/dev/null 2>&1; then
+    def_iface=$(ip -o -4 route show to default 2>/dev/null | awk '{print $5; exit}')
+    [[ -n $def_iface ]] && tc qdisc replace dev "$def_iface" root fq 2>/dev/null || true
+  fi
+
+  local active_bbr
+  active_bbr=$(detect_bbr_version)
+  if [[ $active_bbr == BBRv3* ]]; then
+    ok "Speed tuning applied (${active_bbr} + fq active)."
+  elif [[ $active_bbr == BBR* ]]; then
+    ok "Speed tuning applied (${active_bbr} + fq active). Use menu option 10 to upgrade to BBRv3."
   else
-    warn "Speed tuning applied, but BBR is not supported by this kernel."
+    warn "Speed tuning applied, but BBR is not supported by this kernel (${active_bbr})."
+  fi
+}
+
+install_bbrv3() {
+  clear; echo -e "${BOLD}=== Install / Enable BBRv3 (XanMod Kernel) ===${NC}"
+  local cur_bbr arch level branch_choice pkg_name
+  cur_bbr=$(detect_bbr_version)
+  arch=$(uname -m)
+
+  echo -e " Current Kernel : ${CYAN}$(uname -r)${NC}"
+  echo -e " Current BBR    : ${GREEN}${cur_bbr}${NC}"
+  echo -e " Active qdisc   : $(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown)"
+  echo
+
+  if [[ $cur_bbr == BBRv3* ]]; then
+    ok "BBRv3 is already active on this server!"
+    if ask_yn "Re-apply BBRv3 + fq sysctl tuning now?" y; then
+      tune_sysctl
+    fi
+    return 0
+  fi
+
+  if [[ $arch != "x86_64" && $arch != "amd64" ]]; then
+    err "XanMod BBRv3 kernel packages only support x86_64/amd64 (detected: $arch)."
+    return 1
+  fi
+
+  if command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --container --quiet 2>/dev/null; then
+    err "Container virtualization detected ($(systemd-detect-virt --container 2>/dev/null))."
+    err "Cannot replace kernel inside LXC/OpenVZ containers; only KVM/dedicated servers support BBRv3 kernel upgrades."
+    return 1
+  fi
+
+  if ! command -v apt-get >/dev/null 2>&1; then
+    err "Automatic XanMod BBRv3 installation supports Debian/Ubuntu (apt) systems only."
+    return 1
+  fi
+
+  if command -v mokutil >/dev/null 2>&1 && mokutil --sb-state 2>/dev/null | grep -qi "enabled"; then
+    warn "UEFI Secure Boot appears to be ENABLED. XanMod kernels are unsigned and will not boot with Secure Boot on."
+    ask_yn "Continue anyway?" n || return 1
+  fi
+
+  level=$(detect_x86_64_level)
+  info "Detected CPU instruction level: x86-64-v${level}"
+
+  echo
+  echo "  1) Install XanMod LTS + BBRv3 (Recommended for Debian/Ubuntu VPS stability)"
+  echo "  2) Install XanMod MAIN + BBRv3 (Latest kernel, requires x86-64-v2+)"
+  echo "  3) Offline install from local XanMod .deb directory (for filtered servers)"
+  echo "  4) Apply sysctl tuning only (keep current kernel)"
+  echo "  0) Back"
+  echo
+  read -rp "Select [1]: " branch_choice
+  branch_choice=${branch_choice:-1}
+
+  case "$branch_choice" in
+    4)
+      tune_sysctl
+      return 0
+      ;;
+    0)
+      return 0
+      ;;
+    3)
+      ask "Directory containing linux-image-*xanmod*.deb (and optional headers)" "/root"
+      local deb_dir=$REPLY
+      shopt -s nullglob
+      local debs=("$deb_dir"/linux-image-*xanmod*.deb "$deb_dir"/linux-headers-*xanmod*.deb)
+      shopt -u nullglob
+      if (( ${#debs[@]} == 0 )); then
+        err "No XanMod .deb files found in: $deb_dir"
+        return 1
+      fi
+      info "Installing local packages: ${debs[*]}"
+      dpkg -i "${debs[@]}" || apt-get install -f -y || { err "Offline .deb installation failed."; return 1; }
+      ;;
+    1|2)
+      if [[ $branch_choice == 2 && $level -lt 2 ]]; then
+        warn "XanMod MAIN requires x86-64-v2+; switching automatically to LTS x64v1."
+        branch_choice=1
+      fi
+      if [[ $branch_choice == 1 ]]; then
+        pkg_name="linux-xanmod-lts-x64v${level}"
+      else
+        pkg_name="linux-xanmod-x64v${level}"
+      fi
+
+      info "Installing prerequisites (ca-certificates, gnupg, curl)..."
+      apt-get update -y >/dev/null 2>&1 || true
+      DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates gnupg curl >/dev/null 2>&1 || true
+
+      mkdir -p /etc/apt/keyrings
+      info "Adding official XanMod GPG key..."
+      if ! curl -fsSL --max-time 30 https://dl.xanmod.org/archive.key | gpg --dearmor --yes -o /etc/apt/keyrings/xanmod-archive-keyring.gpg; then
+        err "Failed to download XanMod GPG key. If filtered, use Option 3 (Offline .deb install)."
+        return 1
+      fi
+
+      echo "deb [signed-by=/etc/apt/keyrings/xanmod-archive-keyring.gpg] http://deb.xanmod.org releases main" > /etc/apt/sources.list.d/xanmod-release.list
+      info "Updating XanMod apt repository..."
+      if ! apt-get update -y; then
+        err "Failed to update XanMod apt repo. If filtered, use Option 3 (Offline .deb install)."
+        return 1
+      fi
+
+      info "Installing package: ${pkg_name} (this may take 1-2 minutes)..."
+      if ! DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg_name"; then
+        err "Failed to install ${pkg_name}. Check 'apt-cache search linux-xanmod' for available packages."
+        return 1
+      fi
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+
+  command -v update-grub >/dev/null 2>&1 && update-grub >/dev/null 2>&1 || true
+  tune_sysctl
+
+  echo
+  ok "XanMod BBRv3 kernel installed and sysctl configured!"
+  warn "A REBOOT is required to boot into the new BBRv3 kernel."
+  info "After reboot, verify with: uname -r && sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc"
+  if ask_yn "Reboot server now?" y; then
+    reboot
   fi
 }
 
@@ -3486,12 +3686,13 @@ print_summary() {
   [[ $TRANSPORT == encryption || $TRANSPORT == encryption-aes || $TRANSPORT == reality ]] && echo -e " Secret       : $PROTO_SECRET"
   [[ $TRANSPORT == obfs || $TRANSPORT == kcp-obfs || $TRANSPORT == gns-obfs ]] && echo -e " Obfs XOR key : $OBFS_KEY"
   [[ $TRANSPORT == kcp-fec ]] && echo -e " FEC shards   : ${FEC_DATA:-10}/${FEC_PARITY:-3}"
-  [[ $TRANSPORT == gns || $TRANSPORT == gns-obfs ]] && echo -e " GNS rate     : ${GNS_RATE:-16777216} B/s"
+  [[ $TRANSPORT == gns || $TRANSPORT == gns-obfs ]] && echo -e " GNS rate     : ${GNS_RATE:-104857600} B/s"
   [[ $TRANSPORT == ws || $TRANSPORT == wss || $TRANSPORT == http2 || $TRANSPORT == http-split ]] && echo -e " HTTP/WS Host : $WS_HOST$WS_PATH"
   [[ $TRANSPORT == reality ]] && echo -e " Reality SNI  : $REALITY_SNI"
   [[ $TRANSPORT == quic || $TRANSPORT == kcp-tls || $TRANSPORT == stripe-tls || $TRANSPORT == halfduplex-quic || $TRANSPORT == tls || $TRANSPORT == tls-frag || $TRANSPORT == rtmps ]] && echo -e " TLS/QUIC SNI : $QUIC_SNI"
   echo -e " Peer IP      : ${PEER:-any}"
   echo -e " Core version : $(cat "$WW_DIR/VERSION" 2>/dev/null)"
+  echo -e " BBR          : $(detect_bbr_version) (qdisc: $(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown))"
   if systemctl is-active --quiet "$SERVICE_NAME"; then
     echo -e " Service      : ${GREEN}running${NC}"
   else
@@ -3535,12 +3736,13 @@ show_status() {
   fi
   [[ $tr == obfs || $tr == kcp-obfs || $tr == gns-obfs ]] && echo " XOR key   : ${OBFS_KEY:-165}"
   [[ $tr == kcp-fec ]] && echo " FEC       : ${FEC_DATA:-10}/${FEC_PARITY:-3}"
-  [[ $tr == gns || $tr == gns-obfs ]] && echo " GNS rate  : ${GNS_RATE:-16777216} B/s"
+  [[ $tr == gns || $tr == gns-obfs ]] && echo " GNS rate  : ${GNS_RATE:-104857600} B/s"
   [[ $tr == ws || $tr == wss || $tr == http2 || $tr == http-split ]] && echo " HTTP Host : ${WS_HOST:-www.cloudflare.com}${WS_PATH:-/ws}"
   [[ $tr == reality ]] && echo " SNI       : ${REALITY_SNI:-www.microsoft.com}"
   [[ $tr == quic || $tr == kcp-tls || $tr == stripe-tls || $tr == halfduplex-quic || $tr == tls || $tr == tls-frag || $tr == rtmps ]] && echo " SNI       : ${QUIC_SNI:-quic.waterwall.local}"
   echo " Peer IP   : ${PEER:-any}"
   echo " Core      : $(cat "$WW_DIR/VERSION" 2>/dev/null)"
+  echo " BBR       : $(detect_bbr_version) (qdisc: $(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown))"
   echo " Installed : ${INSTALLED:-unknown}"
   echo
   if systemctl is-active --quiet "$SERVICE_NAME"; then
@@ -3807,9 +4009,9 @@ main_menu() {
       if systemctl is-active --quiet "$SERVICE_NAME"; then st="${GREEN}running${NC}"; else st="${YELLOW}stopped${NC}"; fi
     fi
     echo -e "${CYAN}╔══════════════════════════════════════════════════╗${NC}"
-    echo -e "${CYAN}║${NC}${BOLD}        WaterWall Tunnel Manager (Pro)            ${NC}${CYAN}║${NC}"
+    echo -e "${CYAN}║${NC}${BOLD}       WaterWall Tunnel Manager (Pro + BBRv3)     ${NC}${CYAN}║${NC}"
     echo -e "${CYAN}╚══════════════════════════════════════════════════╝${NC}"
-    echo -e "  Tunnel: $st"
+    echo -e "  Tunnel: $st  |  BBR: ${CYAN}$(detect_bbr_version)${NC}"
     echo
     echo "  1) Install Server  (Iran)"
     echo "  2) Install Client  (Kharej)"
@@ -3820,6 +4022,7 @@ main_menu() {
     echo "  7) Test & Rank Protocols (Live Speed & Ping Benchmark)"
     echo "  8) Update WaterWall Core (latest release)"
     echo "  9) Add / Edit Forwarded Ports (Iran / Client)"
+    echo " 10) Install / Enable BBRv3 (XanMod Kernel)"
     echo "  0) Exit"
     echo
     local c; read -rp "Select an option: " c
@@ -3833,6 +4036,7 @@ main_menu() {
       7) benchmark_protocols; pause ;;
       8) update_core; pause ;;
       9) edit_ports; pause ;;
+      10) install_bbrv3; pause ;;
       0) exit 0 ;;
       *) err "Invalid option"; sleep 1 ;;
     esac
