@@ -2127,7 +2127,9 @@ bench_write_initiator_config() { # dir tr peer tp udn local_port
   if ipv6_supported; then IPV6=1; else IPV6=0; fi
 
   local mid_nodes="" entry="peer_tx" mc=2
-  [[ $tr == stripe || $tr == stripe-tls ]] && mc=1
+  case "$tr" in
+    stripe|stripe-tls|halfduplex|halfduplex-quic|http-split) mc=1 ;;
+  esac
   if transport_uses_mux "$tr"; then
     entry="mux_c"
     mid_nodes="    $(mux_client_node_json "mux_c" "peer_tx" "$mc" "$tr"),"$'\n'
@@ -2221,9 +2223,9 @@ import base64, socket, sys, threading, time
 port = int(sys.argv[1])
 rep_file = sys.argv[2]
 CHUNK = b'Z' * 65536
-ACK_STEP = 131072
-MIN_WIN = 2097152      # 2 MiB floor: avoids high-RTT ramp starvation on fast WANs
-MAX_WIN = 33554432     # 32 MiB ceiling: saturates multi-gigabit BDP links
+ACK_STEP = 65536
+MIN_WIN = 524288       # 512 KiB floor: fits under HalfDuplex 2 MiB limit while keeping RTT responsive
+MAX_WIN = 16777216     # 16 MiB ceiling: saturates multi-gigabit BDP links
 MAX_BYTES = 536870912  # 512 MiB safety cap per test
 
 def recv_line(conn, buf):
@@ -2269,29 +2271,28 @@ def handle(conn):
                 max_b = int(cmd[1]) if len(cmd) > 1 else MAX_BYTES
                 max_s = float(cmd[2]) if len(cmd) > 2 else 2.5
                 lock = threading.Condition()
-                state = {'acked': 0, 'stop': False}
+                state = {'acked': 0, 'stop': False, 'client_done': False}
 
                 def ack_reader(init_buf):
                     abuf = init_buf
                     try:
                         while True:
-                            with lock:
-                                if state['stop']:
-                                    break
                             aline, abuf = recv_line(conn, abuf)
                             if aline.startswith('K '):
                                 val = int(aline.split()[1])
                                 with lock:
                                     state['acked'] = val
                                     lock.notify_all()
-                            elif aline == 'STOP':
+                            elif aline in ('D', 'DONE', 'STOP'):
                                 with lock:
                                     state['stop'] = True
+                                    state['client_done'] = True
                                     lock.notify_all()
                                 break
                     except Exception:
                         with lock:
                             state['stop'] = True
+                            state['client_done'] = True
                             lock.notify_all()
 
                 rt = threading.Thread(target=ack_reader, args=(buf,), daemon=True)
@@ -2306,7 +2307,7 @@ def handle(conn):
                             elapsed = max(0.05, time.monotonic() - t0)
                             acked = state['acked']
                             bw = acked / elapsed if acked > 0 else 0.0
-                            win = max(MIN_WIN, min(MAX_WIN, int(bw * 0.50)))
+                            win = max(MIN_WIN, min(MAX_WIN, int(bw * 0.40)))
                             if (sent - acked) < win or (time.monotonic() - t0) >= max_s:
                                 break
                             lock.wait(timeout=0.05)
@@ -2316,10 +2317,18 @@ def handle(conn):
                     conn.sendall(f'C {n}\n'.encode('ascii') + CHUNK[:n])
                     sent += n
 
-                with lock:
-                    state['stop'] = True
-                    lock.notify_all()
                 conn.sendall(b'E\n')
+                # Wait for Runner to finish reading E\n and acknowledge (D\n or EOF)
+                # BEFORE closing conn, preventing TCP RST from aborting in-flight DOWN data!
+                with lock:
+                    end_wait = time.monotonic() + 4.0
+                    while not state['client_done']:
+                        rem = end_wait - time.monotonic()
+                        if rem <= 0:
+                            break
+                        lock.wait(timeout=rem)
+                    state['stop'] = True
+                rt.join(timeout=0.5)
                 break
             elif cmd[0] == 'UP':
                 total = 0
@@ -2341,6 +2350,13 @@ def handle(conn):
                             conn.sendall(f'K {total}\n'.encode('ascii'))
                 dt = max(0.02, (time.monotonic() - t_first) if t_first is not None else 0.02)
                 conn.sendall(f'UP_OK {total} {dt:.4f}\n'.encode('ascii'))
+                # Wait briefly for Runner to close after reading UP_OK (prevents premature RST)
+                try:
+                    conn.settimeout(1.5)
+                    while conn.recv(64):
+                        pass
+                except Exception:
+                    pass
                 break
             elif cmd[0] == 'REPORT' and len(cmd) > 1:
                 txt = base64.b64decode(cmd[1]).decode('utf-8', 'replace')
@@ -2376,12 +2392,12 @@ port = int(sys.argv[1])
 dur = float(sys.argv[2])
 CHUNK = b'U' * 65536
 HDR_CHUNK = f'C {len(CHUNK)}\n'.encode('ascii') + CHUNK
-ACK_STEP = 131072
-MIN_WIN = 2097152
-MAX_WIN = 33554432
+ACK_STEP = 65536
+MIN_WIN = 524288
+MAX_WIN = 16777216
 MAX_BYTES = 536870912
 
-def dial_ready(timeout=8.0, wait_listen=5.0):
+def dial_ready(timeout=12.0, wait_listen=5.0):
     deadline = time.monotonic() + wait_listen
     last_err = None
     while True:
@@ -2429,7 +2445,7 @@ stage = 'CONNECT'
 try:
     # 1. Warmup + 5 steady-state RTT Ping probes on one stream (separates handshake from RTT)
     stage = 'PING'
-    s = dial_ready(timeout=8.0, wait_listen=5.0)
+    s = dial_ready(timeout=12.0, wait_listen=5.0)
     buf = b''
     # Probe 0: handshake warmup
     s.sendall(b'PING\n')
@@ -2448,9 +2464,9 @@ try:
     s.close()
     ping_ms = sum(rtts) / len(rtts)
 
-    # 2. Download Mbps (adaptive credit-ACKed stream)
+    # 2. Download Mbps (adaptive credit-ACKed stream with clean end handshake)
     stage = 'DOWN'
-    s = dial_ready(timeout=max(18.0, dur + 15.0), wait_listen=2.0)
+    s = dial_ready(timeout=max(20.0, dur + 18.0), wait_listen=3.0)
     s.sendall(f'DOWN {MAX_BYTES} {dur:.2f}\n'.encode('ascii'))
     down_bytes = 0
     since_ack = 0
@@ -2474,6 +2490,10 @@ try:
                 except Exception:
                     pass
     down_dt = max(0.02, (time.monotonic() - t_first) if t_first is not None else 0.02)
+    try:
+        s.sendall(b'D\n')
+    except Exception:
+        pass
     s.close()
     if down_bytes <= 0:
         raise ZeroBytesError('DOWN_ZERO')
@@ -2481,7 +2501,7 @@ try:
 
     # 3. Upload Mbps (adaptive credit-ACKed stream)
     stage = 'UP'
-    s = dial_ready(timeout=max(18.0, dur + 15.0), wait_listen=2.0)
+    s = dial_ready(timeout=max(20.0, dur + 18.0), wait_listen=3.0)
     s.sendall(b'UP\n')
     lock = threading.Condition()
     state = {'acked': 0, 'up_ok': None, 'err': None}
@@ -2518,7 +2538,7 @@ try:
                 elapsed = max(0.05, time.monotonic() - t0)
                 acked = state['acked']
                 bw = acked / elapsed if acked > 0 else 0.0
-                win = max(MIN_WIN, min(MAX_WIN, int(bw * 0.50)))
+                win = max(MIN_WIN, min(MAX_WIN, int(bw * 0.40)))
                 if (sent - acked) < win or (time.monotonic() - t0) >= dur:
                     break
                 lock.wait(timeout=0.05)
@@ -2529,7 +2549,7 @@ try:
 
     s.sendall(b'E\n')
     with lock:
-        wait_deadline = time.monotonic() + max(15.0, dur + 15.0)
+        wait_deadline = time.monotonic() + max(18.0, dur + 16.0)
         while state['up_ok'] is None and state['err'] is None:
             rem = wait_deadline - time.monotonic()
             if rem <= 0:
@@ -2624,7 +2644,7 @@ bench_filter_supported_protos() { # bdir bbase sink_p wl_peer protos...
     bench_write_responder_configs "$bdir" "$bbase" "$sink_p" "$wl_peer" "$tr"
     ( cd "$bdir" && exec "$WW_DIR/Waterwall" --config:"$bdir/core.json" >/dev/null 2>&1 ) &
     test_pid=$!
-    sleep 0.45
+    sleep 0.55
     if kill -0 "$test_pid" 2>/dev/null; then
       BENCH_SUPPORTED_PROTOS+=("$tr")
       kill -TERM "$test_pid" 2>/dev/null || true
@@ -2831,7 +2851,8 @@ benchmark_protocols() {
     ROLE=$orig_ROLE; MODE=$orig_MODE; TRANSPORT=$orig_TR; PEER=$orig_PEER
     return 1
   fi
-  local k=0 raw_rows=() res status ping_ms down_mbps up_mbps note sc_val
+  local k=0 raw_rows=() res status ping_ms down_mbps up_mbps note sc_val err_log="$WW_DIR/last_bench_errors.log" has_fail=0
+  : > "$err_log"
   echo
   printf "%-16s | %-6s | %-9s | %-11s | %-11s | %s\n" "Protocol" "Status" "Ping (ms)" "Download" "Upload" "Note"
   echo "-----------------+--------+-----------+-------------+-------------+----------------"
@@ -2843,7 +2864,10 @@ benchmark_protocols() {
     bench_write_initiator_config "$bdir" "$tr" "$PEER" "$tp" "$udn" "$local_p"
     ( cd "$bdir" && exec "$WW_DIR/Waterwall" --config:"$bdir/core.json" >"$bdir/log/startup.log" 2>&1 ) &
     ww_pid=$!
-    sleep 0.25
+    case "$tr" in
+      stripe|stripe-tls|reality|quic|halfduplex|halfduplex-quic|kcp-tls|gns|gns-obfs|tls|tls-frag|wss|http2|http-split|rtmp|rtmps) sleep 1.0 ;;
+      *) sleep 0.6 ;;
+    esac
 
     if kill -0 "$ww_pid" 2>/dev/null; then
       res=$(bench_measure_py "$local_p" "$dur_sec")
@@ -2862,6 +2886,11 @@ benchmark_protocols() {
     if [[ $status == OK ]]; then
       printf "%-16s | ${GREEN}%-6s${NC} | %7s ms | %6s Mbps | %6s Mbps | %s\n" "$tr" "OK" "$ping_ms" "$down_mbps" "$up_mbps" "-"
     else
+      has_fail=1
+      {
+        echo "=== $tr ($note) ==="
+        tail -n 8 "$bdir/log/startup.log" "$bdir/log/core.log" "$bdir/log/network.log" 2>/dev/null || true
+      } >> "$err_log"
       printf "%-16s | ${RED}%-6s${NC} | %9s | %11s | %11s | %s\n" "$tr" "FAIL" "-" "-" "-" "${note:-ERR}"
     fi
   done
@@ -2904,6 +2933,11 @@ benchmark_protocols() {
   clear
   echo -e "${BOLD}$report_txt${NC}"
   printf '%s\n' "$report_txt" > "$WW_DIR/last_benchmark.txt" 2>/dev/null || true
+  if (( has_fail )); then
+    info "Failure logs saved to: $err_log"
+  else
+    rm -f "$err_log"
+  fi
 
   if [[ -n $winner ]]; then
     local wk_k
