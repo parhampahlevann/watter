@@ -14,19 +14,20 @@ STATE_FILE="${WW_DIR}/tunnel.env"
 REPO="radkesvat/WaterWall"
 MAX_PORTS=400
 
+# Optimized profile: lower idle pools, 2 Mux carriers/worker, 4 MiB UDP buffers, and bounded queue memory.
 # Pre-opened idle reverse streams per worker (with Mux, uses virtual streams over warm carriers).
-MIN_UNUSED="${MIN_UNUSED:-16}"
-# Carrier TCP connections per worker for Mux mode (empty = auto-scaled by CPU cores).
+MIN_UNUSED="${MIN_UNUSED:-4}"
+# Carrier TCP connections per worker for Mux mode (empty = balanced default of 2).
 MUX_CONNS="${MUX_CONNS:-}"
 TRANSPORT="${TRANSPORT:-mux}"
 WORKERS="${WORKERS:-0}"
 
 # Optional transport parameters (persisted in tunnel.env).
-STRIPE_CONNS="${STRIPE_CONNS:-8}"
-FISHER_TRIES="${FISHER_TRIES:-3}"
+STRIPE_CONNS="${STRIPE_CONNS:-4}"
+FISHER_TRIES="${FISHER_TRIES:-2}"
 FEC_DATA="${FEC_DATA:-10}"
 FEC_PARITY="${FEC_PARITY:-3}"
-GNS_RATE="${GNS_RATE:-31457280}"
+GNS_RATE="${GNS_RATE:-104857600}"
 PROTO_SECRET="${PROTO_SECRET:-}"
 REALITY_SNI="${REALITY_SNI:-www.microsoft.com}"
 REALITY_PORT="${REALITY_PORT:-443}"
@@ -72,7 +73,6 @@ install_deps() {
     done
     pkg_list+=("ca-certificates")
     info "Installing dependencies: ${pkg_list[*]}"
-    apt-get update -y >/dev/null 2>&1 || warn "apt-get update returned non-zero; continuing..."
     DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkg_list[@]}" >/dev/null 2>&1 || true
   elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
     for c in "${missing_cmds[@]}"; do
@@ -245,14 +245,9 @@ compute_mux_conns() {
     echo "$MUX_CONNS"
     return
   fi
-  local cpus
-  cpus=$(cpu_count)
-  if   (( cpus <= 1 )); then echo 8
-  elif (( cpus == 2 )); then echo 6
-  elif (( cpus <= 4 )); then echo 4
-  elif (( cpus <= 8 )); then echo 4
-  else echo 3
-  fi
+  # Two warm carrier connections per worker balance throughput and resource use.
+  # MUX_CONNS can override this if live benchmarks justify more parallel carriers.
+  echo 2
 }
 
 # Populates global arrays:
@@ -458,12 +453,13 @@ download_core() {
 # otherwise "false" (preserves kernel autotuning without setsockopt failure on restricted VMs).
 sock_large_buf_val() {
   local wm rm
-  wm=$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 16777216)
-  rm=$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 16777216)
-  if [[ $wm =~ ^[0-9]+$ && $rm =~ ^[0-9]+$ ]] && (( wm >= 16777216 && rm >= 16777216 )); then
-    echo "true"
+  wm=$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)
+  rm=$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)
+  # WaterWall accepts an explicit byte count; 4 MiB is a lighter UDP socket budget.
+  if [[ $wm =~ ^[0-9]+$ && $rm =~ ^[0-9]+$ ]] && (( wm >= 4194304 && rm >= 4194304 )); then
+    echo 4194304
   else
-    echo "false"
+    echo false
   fi
 }
 
@@ -538,7 +534,7 @@ transport_label() {
     preconnect)      echo "PreConnect Fast-Pool (1:1 warm TCP)" ;;
     raw)             echo "Raw (1:1 plain TCP + native UDP)" ;;
     keepalive)       echo "KeepAlive TCP (1:1 + 10s Dead-Link Watchdog)" ;;
-    fisher)          echo "ConnectionFisher (Races ${FISHER_TRIES:-3}x TCP + Mux)" ;;
+    fisher)          echo "ConnectionFisher (Races ${FISHER_TRIES:-2}x TCP + Mux)" ;;
     kcp)             echo "KCP (Uncapped Window + No-Collapse + Mux)" ;;
     kcp-fec)         echo "KCP + FEC (Reed-Solomon ${FEC_DATA:-10}/${FEC_PARITY:-3} + Mux)" ;;
     kcp-obfs)        echo "KCP + XOR Obfs (Anti-UDP DPI + Mux)" ;;
@@ -547,8 +543,8 @@ transport_label() {
     gns-obfs)        echo "GNS + XOR Obfs (Anti-0-Pad DPI Uncapped + Mux)" ;;
     enet)            echo "ENet (Reliable UDP 1.3 Uncapped + Mux)" ;;
     quic)            echo "QUIC v1 (TLS 1.3 + BBRv2 UDP + Credit Mux)" ;;
-    stripe)          echo "ConnectionStripe (${STRIPE_CONNS:-8}x TCP + Mux)" ;;
-    stripe-tls)      echo "ConnectionStripe + TLS 1.3 (${STRIPE_CONNS:-8}x TLS + Mux)" ;;
+    stripe)          echo "ConnectionStripe (${STRIPE_CONNS:-4}x TCP + Mux)" ;;
+    stripe-tls)      echo "ConnectionStripe + TLS 1.3 (${STRIPE_CONNS:-4}x TLS + Mux)" ;;
     halfduplex)      echo "HalfDuplex (TCP up + KCP dn + Mux)" ;;
     halfduplex-quic) echo "HalfDuplex (TLS up + QUIC/BBRv2 dn + Credit Mux)" ;;
     bgp4)            echo "BGP4 (BGP framing camouflage + Mux)" ;;
@@ -627,7 +623,7 @@ write_core_json() {
   "log": {
     "path": "log/",
     "internal": { "loglevel": "WARN",  "file": "internal.log", "console": false },
-    "core":     { "loglevel": "INFO",  "file": "core.log",     "console": true },
+    "core":     { "loglevel": "WARN",  "file": "core.log",     "console": false },
     "network":  { "loglevel": "ERROR", "file": "network.log",  "console": false },
     "dns":      { "loglevel": "ERROR", "file": "dns.log",      "console": false }
   },
@@ -671,9 +667,9 @@ mux_client_node_json() { # node_name next_node per_worker [transport]
         "ping-interval": 5000,
         "tolerance-ms": 15000,
         "child-buffer-resume-threshold": 1048576,
-        "parent-write-buffer-pause-threshold": 8388608,
-        "parent-write-buffer-resume-threshold": 2097152,
-        "parent-write-buffer-limit": 67108864
+        "parent-write-buffer-pause-threshold": 4194304,
+        "parent-write-buffer-resume-threshold": 1048576,
+        "parent-write-buffer-limit": 16777216
       }, "next": "$next" }
 EOF
 }
@@ -690,9 +686,9 @@ mux_server_node_json() { # node_name next_node [transport]
       "settings": {
         $flow_fields
         "keepalive": true,
-        "parent-write-buffer-pause-threshold": 8388608,
-        "parent-write-buffer-resume-threshold": 2097152,
-        "parent-write-buffer-limit": 67108864
+        "parent-write-buffer-pause-threshold": 4194304,
+        "parent-write-buffer-resume-threshold": 1048576,
+        "parent-write-buffer-limit": 16777216
       }, "next": "$next" }
 EOF
 }
@@ -714,11 +710,11 @@ responder_carrier_nodes() { # t udn wl transport target_node
   local large_buf; large_buf=$(sock_large_buf_val)
   local tcp_buf="\"nodelay\": true, \"large-send-buffer\": $(sock_tcp_buf_val), \"large-recv-buffer\": $(sock_tcp_buf_val)"
   local udp_buf="\"large-send-buffer\": $large_buf, \"large-recv-buffer\": $large_buf"
-  # Uncapped high-BDP KCP: 8192 window (~10.5 MiB in-flight/session), instant ACK, no cwnd collapse on upload jitter, 1360 MTU
-  local kcp_opt='"kcp-nodelay": true, "kcp-interval-ms": 10, "kcp-resend": 2, "kcp-no-congestion-control": true, "kcp-send-window": 1024, "kcp-recv-window": 1024, "kcp-initial-cwnd": 128, "kcp-rx-minrto-ms": 100, "kcp-ack-batch": 1, "kcp-send-buffer-limit": 4194304, "send-mtu": 1300'
-  local gns_opt="\"send-mtu\": 1300, \"send-rate\": ${GNS_RATE:-31457280}, \"nagle-time-us\": 500, \"send-buffer-limit\": 8388608, \"receive-buffer-limit\": 33554432, \"carrier-queue-limit\": 8192"
-  local enet_opt='"send-mtu": 1300, "incoming-bandwidth": 0, "outgoing-bandwidth": 0, "send-buffer-limit": 16777216, "receive-buffer-limit": 33554432, "carrier-queue-limit": 8192'
-  local quic_opt="\"cert-file\": \"$cert_esc\", \"key-file\": \"$key_esc\", \"protocol\": \"h3\", \"max-packet-size\": 1280, \"receive-window-bytes\": 16777216, \"max-buffered-bytes\": 67108864, \"max-buffered-buffers\": 8192, \"idle-timeout-ms\": 60000"
+  # High-BDP KCP: 8192 windows, 4096 initial cwnd, 30ms minimum RTO; 1300 MTU for encapsulation headroom
+  local kcp_opt='"kcp-nodelay": true, "kcp-interval-ms": 10, "kcp-resend": 2, "kcp-no-congestion-control": true, "kcp-send-window": 8192, "kcp-recv-window": 8192, "kcp-initial-cwnd": 4096, "kcp-rx-minrto-ms": 30, "kcp-ack-batch": 1, "send-mtu": 1300'
+  local gns_opt="\"send-mtu\": 1300, \"send-rate\": ${GNS_RATE:-104857600}, \"send-buffer-limit\": 8388608, \"receive-buffer-limit\": 16777216, \"carrier-queue-limit\": 1024"
+  local enet_opt='"send-mtu": 1300, "incoming-bandwidth": 0, "outgoing-bandwidth": 0, "send-buffer-limit": 4194304, "receive-buffer-limit": 8388608, "carrier-queue-limit": 1024'
+  local quic_opt="\"cert-file\": \"$cert_esc\", \"key-file\": \"$key_esc\", \"protocol\": \"h3\", \"max-packet-size\": 1350, \"receive-window-bytes\": 8388608, \"max-buffered-bytes\": 33554432, \"max-buffered-buffers\": 4096, \"idle-timeout-ms\": 60000"
 
   case "$tr" in
     keepalive)
@@ -810,7 +806,7 @@ EOF
     stripe)
       cat <<EOF
     { "name": "stripe_s", "type": "ConnectionStripeServer",
-      "settings": { "max-connections": 32, "receive-window-bytes": 16777216, "max-buffered-bytes": 67108864 }, "next": "$target" },
+      "settings": { "max-connections": 32, "receive-window-bytes": 4194304, "max-buffered-bytes": 16777216 }, "next": "$target" },
     { "name": "peer_in", "type": "TcpListener",
       "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "stripe_s" }
 EOF
@@ -818,7 +814,7 @@ EOF
     stripe-tls)
       cat <<EOF
     { "name": "stripe_s", "type": "ConnectionStripeServer",
-      "settings": { "max-connections": 32, "receive-window-bytes": 16777216, "max-buffered-bytes": 67108864 }, "next": "$target" },
+      "settings": { "max-connections": 32, "receive-window-bytes": 4194304, "max-buffered-bytes": 16777216 }, "next": "$target" },
     { "name": "tls_s", "type": "TlsServer",
       "settings": { "cert-file": "$cert_esc", "key-file": "$key_esc", "select-alpns": ["h2", "http/1.1"], "session-cache": "builtin", "session-tickets": true }, "next": "stripe_s" },
     { "name": "peer_in", "type": "TcpListener",
@@ -916,7 +912,7 @@ EOF
     http2)
       cat <<EOF
     { "name": "http_s", "type": "HttpServer",
-      "settings": { "host": "$ws_esc", "path": "$ws_path_esc", "method": "POST", "http-version": 2, "http2-data-limit": 67108864, "http2-stream-window": 67108864, "http2-connection-window": 134217728 }, "next": "$target" },
+      "settings": { "host": "$ws_esc", "path": "$ws_path_esc", "method": "POST", "http-version": 2, "http2-data-limit": 16777216, "http2-stream-window": 16777216, "http2-connection-window": 33554432 }, "next": "$target" },
     { "name": "tls_s", "type": "TlsServer",
       "settings": { "cert-file": "$cert_esc", "key-file": "$key_esc", "select-alpns": ["h2"], "session-cache": "builtin", "session-tickets": true }, "next": "http_s" },
     { "name": "peer_in", "type": "TcpListener",
@@ -980,15 +976,15 @@ initiator_carrier_nodes() { # peer_ip t udn transport
   quic_sni_esc=$(json_escape "${QUIC_SNI:-quic.waterwall.local}")
   ws_esc=$(json_escape "${WS_HOST:-www.cloudflare.com}")
   ws_path_esc=$(json_escape "${WS_PATH:-/ws}")
-  sc=${STRIPE_CONNS:-8}
+  sc=${STRIPE_CONNS:-4}
 
   local large_buf; large_buf=$(sock_large_buf_val)
   local tcp_out="\"nodelay\": true, \"fastopen\": false, \"large-send-buffer\": $(sock_tcp_buf_val), \"large-recv-buffer\": $(sock_tcp_buf_val)"
   local udp_out="\"large-send-buffer\": $large_buf, \"large-recv-buffer\": $large_buf"
-  local kcp_opt='"kcp-nodelay": true, "kcp-interval-ms": 10, "kcp-resend": 2, "kcp-no-congestion-control": true, "kcp-send-window": 1024, "kcp-recv-window": 1024, "kcp-initial-cwnd": 128, "kcp-rx-minrto-ms": 100, "kcp-ack-batch": 1, "kcp-send-buffer-limit": 4194304, "send-mtu": 1300'
-  local gns_opt="\"send-mtu\": 1300, \"send-rate\": ${GNS_RATE:-31457280}, \"nagle-time-us\": 500, \"send-buffer-limit\": 8388608, \"receive-buffer-limit\": 33554432, \"carrier-queue-limit\": 8192"
-  local enet_opt='"send-mtu": 1300, "incoming-bandwidth": 0, "outgoing-bandwidth": 0, "send-buffer-limit": 16777216, "receive-buffer-limit": 33554432, "carrier-queue-limit": 8192'
-  local quic_opt="\"sni\": \"$quic_sni_esc\", \"verify\": false, \"protocol\": \"h3\", \"max-packet-size\": 1280, \"receive-window-bytes\": 16777216, \"max-buffered-bytes\": 67108864, \"max-buffered-buffers\": 8192, \"idle-timeout-ms\": 60000"
+  local kcp_opt='"kcp-nodelay": true, "kcp-interval-ms": 10, "kcp-resend": 2, "kcp-no-congestion-control": true, "kcp-send-window": 8192, "kcp-recv-window": 8192, "kcp-initial-cwnd": 4096, "kcp-rx-minrto-ms": 30, "kcp-ack-batch": 1, "send-mtu": 1300'
+  local gns_opt="\"send-mtu\": 1300, \"send-rate\": ${GNS_RATE:-104857600}, \"send-buffer-limit\": 8388608, \"receive-buffer-limit\": 16777216, \"carrier-queue-limit\": 1024"
+  local enet_opt='"send-mtu": 1300, "incoming-bandwidth": 0, "outgoing-bandwidth": 0, "send-buffer-limit": 4194304, "receive-buffer-limit": 8388608, "carrier-queue-limit": 1024'
+  local quic_opt="\"sni\": \"$quic_sni_esc\", \"verify\": false, \"protocol\": \"h3\", \"max-packet-size\": 1350, \"receive-window-bytes\": 8388608, \"max-buffered-bytes\": 33554432, \"max-buffered-buffers\": 4096, \"idle-timeout-ms\": 60000"
 
   local rtmp_host=$peer
   [[ $peer == *:* ]] && rtmp_host="[$peer]"
@@ -1005,7 +1001,7 @@ EOF
     fisher)
       cat <<EOF
     { "name": "peer_tx", "type": "ConnectionFisherClient",
-      "settings": { "simultaneous-tries-perline": ${FISHER_TRIES:-3} }, "next": "peer_sock" },
+      "settings": { "simultaneous-tries-perline": ${FISHER_TRIES:-2} }, "next": "peer_sock" },
     { "name": "peer_sock", "type": "TcpConnector",
       "settings": { "address": "$peer", "port": $t, $tcp_out } }
 EOF
@@ -1083,7 +1079,7 @@ EOF
     stripe)
       cat <<EOF
     { "name": "peer_tx", "type": "ConnectionStripeClient",
-      "settings": { "connections": $sc, "receive-window-bytes": 16777216, "max-buffered-bytes": 67108864 }, "next": "peer_sock" },
+      "settings": { "connections": $sc, "receive-window-bytes": 4194304, "max-buffered-bytes": 16777216 }, "next": "peer_sock" },
     { "name": "peer_sock", "type": "TcpConnector",
       "settings": { "address": "$peer", "port": $t, $tcp_out } }
 EOF
@@ -1091,7 +1087,7 @@ EOF
     stripe-tls)
       cat <<EOF
     { "name": "peer_tx", "type": "ConnectionStripeClient",
-      "settings": { "connections": $sc, "receive-window-bytes": 16777216, "max-buffered-bytes": 67108864 }, "next": "tls_c" },
+      "settings": { "connections": $sc, "receive-window-bytes": 4194304, "max-buffered-bytes": 16777216 }, "next": "tls_c" },
     { "name": "tls_c", "type": "TlsClient",
       "settings": { "sni": "$quic_sni_esc", "verify": false, "alpns": ["h2", "http/1.1"] }, "next": "peer_sock" },
     { "name": "peer_sock", "type": "TcpConnector",
@@ -1193,7 +1189,7 @@ EOF
     http2)
       cat <<EOF
     { "name": "peer_tx", "type": "HttpClient",
-      "settings": { "host": "$ws_esc", "path": "$ws_path_esc", "scheme": "https", "port": 443, "method": "POST", "http-version": 2, "http2-data-limit": 67108864, "http2-stream-window": 67108864, "http2-connection-window": 134217728 }, "next": "tls_c" },
+      "settings": { "host": "$ws_esc", "path": "$ws_path_esc", "scheme": "https", "port": 443, "method": "POST", "http-version": 2, "http2-data-limit": 16777216, "http2-stream-window": 16777216, "http2-connection-window": 33554432 }, "next": "tls_c" },
     { "name": "tls_c", "type": "TlsClient",
       "settings": { "sni": "$ws_esc", "verify": false, "alpns": ["h2"] }, "next": "peer_sock" },
     { "name": "peer_sock", "type": "TcpConnector",
@@ -1288,9 +1284,9 @@ cfg_rev_client_tcp_smart() { # tag tunnel_port iran_ip transport use_mux use_hea
   local out_port bridge1_next="core_out" hdr_node="" rev_next="peer_tx" mux_node="" min_u=$MIN_UNUSED rev_timeout_json=""
   local large_buf; large_buf=$(sock_large_buf_val)
 
-  [[ $tr == preconnect ]] && (( min_u < 16 )) && min_u=16
+  [[ $tr == preconnect ]] && (( min_u < 8 )) && min_u=8
   if [[ $tr == tcp ]]; then
-    (( min_u < 32 )) && min_u=32
+    (( min_u < 16 )) && min_u=16
     rev_timeout_json=', "unused-timeout-ms": 60000'
   fi
 
@@ -1336,10 +1332,10 @@ cfg_dir_server_tcp_smart() { # tag tunnel_port kharej_ip transport use_mux use_h
     mid_nodes+="    $(mux_client_node_json "mux_c" "peer_tx" "$mux_conns" "$tr"),"$'\n'
   elif [[ $tr == preconnect ]]; then
     engine_node="pre_c"
-    mid_nodes+="    { \"name\": \"pre_c\", \"type\": \"PreConnectClient\", \"settings\": { \"minimum-unused\": 8, \"unused-timeout-ms\": 15000 }, \"next\": \"peer_tx\" },"$'\n'
+    mid_nodes+="    { \"name\": \"pre_c\", \"type\": \"PreConnectClient\", \"settings\": { \"minimum-unused\": 4, \"unused-timeout-ms\": 15000 }, \"next\": \"peer_tx\" },"$'\n'
   elif [[ $tr == tcp ]]; then
     engine_node="pre_c"
-    mid_nodes+="    { \"name\": \"pre_c\", \"type\": \"PreConnectClient\", \"settings\": { \"minimum-unused\": 32, \"unused-timeout-ms\": 60000 }, \"next\": \"peer_tx\" },"$'\n'
+    mid_nodes+="    { \"name\": \"pre_c\", \"type\": \"PreConnectClient\", \"settings\": { \"minimum-unused\": 16, \"unused-timeout-ms\": 60000 }, \"next\": \"peer_tx\" },"$'\n'
   fi
 
   if (( use_hdr )); then
@@ -1490,7 +1486,7 @@ cfg_dir_server_udp_smart() { # tag tunnel_port kharej_ip transport use_mux use_h
     mid_nodes+="    { \"name\": \"pre_c\", \"type\": \"PreConnectClient\", \"settings\": { \"minimum-unused\": 4, \"unused-timeout-ms\": 15000 }, \"next\": \"peer_tx\" },"$'\n'
   elif [[ $tr == tcp ]]; then
     engine_node="pre_c"
-    mid_nodes+="    { \"name\": \"pre_c\", \"type\": \"PreConnectClient\", \"settings\": { \"minimum-unused\": 8, \"unused-timeout-ms\": 60000 }, \"next\": \"peer_tx\" },"$'\n'
+    mid_nodes+="    { \"name\": \"pre_c\", \"type\": \"PreConnectClient\", \"settings\": { \"minimum-unused\": 4, \"unused-timeout-ms\": 60000 }, \"next\": \"peer_tx\" },"$'\n'
   fi
 
   if (( use_hdr )); then
@@ -1674,9 +1670,7 @@ generate_configs() {
 # ---------------------------------------------------------------------
 create_service() {
   local extra_service=""
-  if nice -n -10 true >/dev/null 2>&1; then
-    extra_service=$'Nice=-10\nIOSchedulingClass=best-effort\nIOSchedulingPriority=0'
-  fi
+  # Keep normal CPU scheduling; negative nice values can starve other VPS services.
   cat > "$SERVICE_FILE" <<EOF
 [Unit]
 Description=WaterWall Tunnel
@@ -1774,7 +1768,7 @@ tune_sysctl() {
     rm -f /etc/modules-load.d/waterwall-bbr.conf
   fi
   cat > /etc/sysctl.d/99-waterwall.conf <<'EOF'
-# ---- WaterWall speed & zero-loss tuning ----
+# ---- WaterWall throughput / latency balance ----
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 # High max buffers with safe per-socket defaults so Linux autotuning scales up to 64 MiB without OOM
@@ -1787,25 +1781,23 @@ net.ipv4.tcp_rmem = 4096 262144 67108864
 net.ipv4.tcp_wmem = 4096 262144 67108864
 net.ipv4.udp_rmem_min = 65536
 net.ipv4.udp_wmem_min = 65536
-net.core.netdev_max_backlog = 65536
-net.core.netdev_budget = 600
+net.core.netdev_max_backlog = 8192
+net.core.netdev_budget = 300
 # Let a socket bound to :: accept IPv4 clients too (dual-stack)
 net.ipv6.bindv6only = 0
 # Prevent PMTU blackhole stalls
 net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_base_mss = 1024
 # Keep full cwnd after idle & avoid upload write stalls / bufferbloat
 net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_notsent_lowat = 131072
-net.ipv4.tcp_autocorking = 0
+net.ipv4.tcp_autocorking = 1
 net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_window_scaling = 1
 net.ipv4.tcp_sack = 1
 net.ipv4.tcp_dsack = 1
-net.ipv4.tcp_retries2 = 8
+net.ipv4.tcp_retries2 = 15
 # High concurrency & fast keepalive/recycle
-net.core.somaxconn = 65535
-net.ipv4.tcp_max_syn_backlog = 65535
+net.core.somaxconn = 8192
+net.ipv4.tcp_max_syn_backlog = 8192
 net.ipv4.ip_local_port_range = 10240 65000
 net.ipv4.tcp_fin_timeout = 15
 net.ipv4.tcp_tw_reuse = 1
@@ -1852,7 +1844,6 @@ ensure_quic_cert() {
   if ! command -v openssl >/dev/null 2>&1; then
     info "Installing openssl for self-signed TLS/QUIC certificate..."
     if command -v apt-get >/dev/null 2>&1; then
-      apt-get update -y >/dev/null 2>&1 || true
       DEBIAN_FRONTEND=noninteractive apt-get install -y openssl >/dev/null 2>&1 || true
     elif command -v dnf >/dev/null 2>&1; then
       dnf install -y openssl >/dev/null 2>&1 || true
@@ -1912,10 +1903,13 @@ optimize_existing() {
       TRANSPORT=raw
     fi
   fi
-  if false; then
-    if ask_yn "Current GNS send-rate ($GNS_RATE B/s) limits bandwidth. Set to uncapped max (104857600 B/s)?" y; then
-      GNS_RATE=31457280
-    fi
+  # Balanced pool defaults for the optimized profile; peers must use matching values.
+  MIN_UNUSED=4
+  MUX_CONNS=2
+  STRIPE_CONNS=4
+  FISHER_TRIES=2
+  if [[ $TRANSPORT == gns || $TRANSPORT == gns-obfs ]]; then
+    GNS_RATE=104857600
   fi
   tune_sysctl
   ensure_quic_cert "$ROLE" "$MODE" "$TRANSPORT" || return
@@ -1951,18 +1945,20 @@ switch_protocol() {
   echo -e " Base port        : $BASE"
   echo -e " Peer IP          : ${PEER:-any}"
 
+  # Balanced pool defaults; protocol-specific prompts below can still override them.
+  MIN_UNUSED=4
+  MUX_CONNS=2
+  STRIPE_CONNS=4
+  FISHER_TRIES=2
   choose_transport "$(transport_index "$old_tr")"
+  if [[ $TRANSPORT == gns || $TRANSPORT == gns-obfs ]]; then
+    GNS_RATE=104857600
+  fi
   configure_transport_params "$ROLE" "$MODE" "$TRANSPORT"
 
   if tunnel_port_overlaps_user_ports "$BASE" "$UDP" "$MODE" "$TRANSPORT"; then
     warn "New protocol ports conflict with your forwarded ports (${PORTS[*]}). Choose another base port."
     read_base_port "$BASE"
-  fi
-
-  if false; then
-    if ask_yn "Current GNS send-rate ($GNS_RATE B/s) limits bandwidth. Set to uncapped max (104857600 B/s)?" y; then
-      GNS_RATE=31457280
-    fi
   fi
   tune_sysctl
   ensure_quic_cert "$ROLE" "$MODE" "$TRANSPORT" || return
@@ -2042,9 +2038,9 @@ bench_rank_results() {
 bench_write_responder_configs() { # bench_dir bench_base sink_port peer_ip protos_space_sep
   local bdir=$1 bbase=$2 sink_p=$3 peer=$4 protos_str=$5
   local orig_ww=$WW_DIR orig_secret=${PROTO_SECRET:-} orig_sni=${REALITY_SNI:-www.microsoft.com}
-  local orig_qsni=${QUIC_SNI:-quic.waterwall.local} orig_sc=${STRIPE_CONNS:-8}
+  local orig_qsni=${QUIC_SNI:-quic.waterwall.local} orig_sc=${STRIPE_CONNS:-4}
   local orig_obfs=${OBFS_KEY:-165} orig_ws=${WS_HOST:-www.cloudflare.com} orig_wsp=${WS_PATH:-/ws}
-  local orig_fec_d=${FEC_DATA:-10} orig_fec_p=${FEC_PARITY:-3} orig_gns=${GNS_RATE:-31457280} orig_fisher=${FISHER_TRIES:-3}
+  local orig_fec_d=${FEC_DATA:-10} orig_fec_p=${FEC_PARITY:-3} orig_gns=${GNS_RATE:-104857600} orig_fisher=${FISHER_TRIES:-2}
 
   # Preserve real certificate path before switching WW_DIR to $bdir!
   local CERT_FILE="$orig_ww/certs/quic.crt"
@@ -2053,11 +2049,11 @@ bench_write_responder_configs() { # bench_dir bench_base sink_port peer_ip proto
   PROTO_SECRET="BenchSecret2026"
   REALITY_SNI="www.microsoft.com"
   QUIC_SNI="quic.waterwall.local"
-  STRIPE_CONNS=8
-  FISHER_TRIES=3
+  STRIPE_CONNS=4
+  FISHER_TRIES=2
   FEC_DATA=10
   FEC_PARITY=3
-  GNS_RATE=31457280
+  GNS_RATE=104857600
   OBFS_KEY=165
   WS_HOST="www.cloudflare.com"
   WS_PATH="/ws"
@@ -2119,18 +2115,18 @@ EOF
 bench_write_initiator_config() { # dir tr peer tp udn local_port
   local bdir=$1 tr=$2 peer=$3 tp=$4 udn=$5 lp=$6
   local orig_ww=$WW_DIR orig_secret=${PROTO_SECRET:-} orig_sni=${REALITY_SNI:-www.microsoft.com}
-  local orig_qsni=${QUIC_SNI:-quic.waterwall.local} orig_sc=${STRIPE_CONNS:-8}
+  local orig_qsni=${QUIC_SNI:-quic.waterwall.local} orig_sc=${STRIPE_CONNS:-4}
   local orig_obfs=${OBFS_KEY:-165} orig_ws=${WS_HOST:-www.cloudflare.com} orig_wsp=${WS_PATH:-/ws}
-  local orig_fec_d=${FEC_DATA:-10} orig_fec_p=${FEC_PARITY:-3} orig_gns=${GNS_RATE:-31457280} orig_fisher=${FISHER_TRIES:-3}
+  local orig_fec_d=${FEC_DATA:-10} orig_fec_p=${FEC_PARITY:-3} orig_gns=${GNS_RATE:-104857600} orig_fisher=${FISHER_TRIES:-2}
 
   PROTO_SECRET="BenchSecret2026"
   REALITY_SNI="www.microsoft.com"
   QUIC_SNI="quic.waterwall.local"
-  STRIPE_CONNS=8
-  FISHER_TRIES=3
+  STRIPE_CONNS=4
+  FISHER_TRIES=2
   FEC_DATA=10
   FEC_PARITY=3
-  GNS_RATE=31457280
+  GNS_RATE=104857600
   OBFS_KEY=165
   WS_HOST="www.cloudflare.com"
   WS_PATH="/ws"
@@ -2187,7 +2183,6 @@ bench_ensure_python3() {
   command -v python3 >/dev/null 2>&1 && return 0
   info "Installing python3 for accurate speed/ping benchmark..."
   if command -v apt-get >/dev/null 2>&1; then
-    apt-get update -y >/dev/null 2>&1 || true
     DEBIAN_FRONTEND=noninteractive apt-get install -y python3 >/dev/null 2>&1 || true
   elif command -v dnf >/dev/null 2>&1; then
     dnf install -y python3 >/dev/null 2>&1 || true
@@ -3115,7 +3110,7 @@ configure_transport_params() { # role mode transport
   case "$tr" in
     stripe|stripe-tls)
       while true; do
-        ask "Parallel TCP connections per carrier (2-32)" "${STRIPE_CONNS:-8}"
+        ask "Parallel TCP connections per carrier (2-32)" "${STRIPE_CONNS:-4}"
         if [[ $REPLY =~ ^[0-9]+$ ]] && (( 10#$REPLY >= 2 && 10#$REPLY <= 32 )); then
           STRIPE_CONNS=$((10#$REPLY))
           break
@@ -3135,7 +3130,7 @@ configure_transport_params() { # role mode transport
       ;;
     fisher)
       while true; do
-        ask "Parallel race attempts per connection (2-8)" "${FISHER_TRIES:-3}"
+        ask "Parallel race attempts per connection (2-8)" "${FISHER_TRIES:-2}"
         if [[ $REPLY =~ ^[0-9]+$ ]] && (( 10#$REPLY >= 2 && 10#$REPLY <= 8 )); then
           FISHER_TRIES=$((10#$REPLY))
           break
@@ -3163,7 +3158,7 @@ configure_transport_params() { # role mode transport
       ;;
     gns|gns-obfs)
       while true; do
-        ask "GNS max send-rate bytes/sec per carrier (default 31457280 = 30 MB/s; higher can cause UDP loss)" "${GNS_RATE:-31457280}"
+        ask "GNS max send-rate bytes/sec per carrier (maximum 104857600 B/s; lower to measured link capacity if packet loss appears)" "${GNS_RATE:-104857600}"
         if [[ $REPLY =~ ^[0-9]+$ ]] && (( 10#$REPLY >= 65536 && 10#$REPLY <= 104857600 )); then
           GNS_RATE=$((10#$REPLY))
           break
@@ -3309,11 +3304,11 @@ save_state() {
     printf 'MIN_UNUSED=%q\n' "$MIN_UNUSED"
     printf 'MUX_CONNS=%q\n' "${MUX_CONNS:-}"
     printf 'WORKERS=%q\n' "${WORKERS:-0}"
-    printf 'STRIPE_CONNS=%q\n' "${STRIPE_CONNS:-8}"
-    printf 'FISHER_TRIES=%q\n' "${FISHER_TRIES:-3}"
+    printf 'STRIPE_CONNS=%q\n' "${STRIPE_CONNS:-4}"
+    printf 'FISHER_TRIES=%q\n' "${FISHER_TRIES:-2}"
     printf 'FEC_DATA=%q\n' "${FEC_DATA:-10}"
     printf 'FEC_PARITY=%q\n' "${FEC_PARITY:-3}"
-    printf 'GNS_RATE=%q\n' "${GNS_RATE:-31457280}"
+    printf 'GNS_RATE=%q\n' "${GNS_RATE:-104857600}"
     printf 'PROTO_SECRET=%q\n' "${PROTO_SECRET:-}"
     printf 'REALITY_SNI=%q\n' "${REALITY_SNI:-www.microsoft.com}"
     printf 'REALITY_PORT=%q\n' "${REALITY_PORT:-443}"
@@ -3333,13 +3328,13 @@ load_state() {
   for _v in REALITY_SNI WS_HOST; do
     if [[ ${!_v:-} =~ ^\[([^]]+)\] ]]; then printf -v "$_v" '%s' "${BASH_REMATCH[1]%\}}"; fi
   done
-  MIN_UNUSED="${MIN_UNUSED:-16}"
+  MIN_UNUSED="${MIN_UNUSED:-4}"
   WORKERS="${WORKERS:-0}"
-  STRIPE_CONNS="${STRIPE_CONNS:-8}"
-  FISHER_TRIES="${FISHER_TRIES:-3}"
+  STRIPE_CONNS="${STRIPE_CONNS:-4}"
+  FISHER_TRIES="${FISHER_TRIES:-2}"
   FEC_DATA="${FEC_DATA:-10}"
   FEC_PARITY="${FEC_PARITY:-3}"
-  GNS_RATE="${GNS_RATE:-31457280}"
+  GNS_RATE="${GNS_RATE:-104857600}"
   REALITY_SNI="${REALITY_SNI:-www.microsoft.com}"
   REALITY_PORT="${REALITY_PORT:-443}"
   QUIC_SNI="${QUIC_SNI:-quic.waterwall.local}"
@@ -3505,7 +3500,7 @@ print_summary() {
   [[ $TRANSPORT == encryption || $TRANSPORT == encryption-aes || $TRANSPORT == reality ]] && echo -e " Secret       : $PROTO_SECRET"
   [[ $TRANSPORT == obfs || $TRANSPORT == kcp-obfs || $TRANSPORT == gns-obfs ]] && echo -e " Obfs XOR key : $OBFS_KEY"
   [[ $TRANSPORT == kcp-fec ]] && echo -e " FEC shards   : ${FEC_DATA:-10}/${FEC_PARITY:-3}"
-  [[ $TRANSPORT == gns || $TRANSPORT == gns-obfs ]] && echo -e " GNS rate     : ${GNS_RATE:-31457280} B/s"
+  [[ $TRANSPORT == gns || $TRANSPORT == gns-obfs ]] && echo -e " GNS rate     : ${GNS_RATE:-104857600} B/s"
   [[ $TRANSPORT == ws || $TRANSPORT == wss || $TRANSPORT == http2 || $TRANSPORT == http-split ]] && echo -e " HTTP/WS Host : $WS_HOST$WS_PATH"
   [[ $TRANSPORT == reality ]] && echo -e " Reality SNI  : $REALITY_SNI"
   [[ $TRANSPORT == quic || $TRANSPORT == kcp-tls || $TRANSPORT == stripe-tls || $TRANSPORT == halfduplex-quic || $TRANSPORT == tls || $TRANSPORT == tls-frag || $TRANSPORT == rtmps ]] && echo -e " TLS/QUIC SNI : $QUIC_SNI"
@@ -3554,7 +3549,7 @@ show_status() {
   fi
   [[ $tr == obfs || $tr == kcp-obfs || $tr == gns-obfs ]] && echo " XOR key   : ${OBFS_KEY:-165}"
   [[ $tr == kcp-fec ]] && echo " FEC       : ${FEC_DATA:-10}/${FEC_PARITY:-3}"
-  [[ $tr == gns || $tr == gns-obfs ]] && echo " GNS rate  : ${GNS_RATE:-31457280} B/s"
+  [[ $tr == gns || $tr == gns-obfs ]] && echo " GNS rate  : ${GNS_RATE:-104857600} B/s"
   [[ $tr == ws || $tr == wss || $tr == http2 || $tr == http-split ]] && echo " HTTP Host : ${WS_HOST:-www.cloudflare.com}${WS_PATH:-/ws}"
   [[ $tr == reality ]] && echo " SNI       : ${REALITY_SNI:-www.microsoft.com}"
   [[ $tr == quic || $tr == kcp-tls || $tr == stripe-tls || $tr == halfduplex-quic || $tr == tls || $tr == tls-frag || $tr == rtmps ]] && echo " SNI       : ${QUIC_SNI:-quic.waterwall.local}"
@@ -3835,7 +3830,7 @@ main_menu() {
     echo "  2) Install Client  (Kharej)"
     echo "  3) Status"
     echo "  4) Remove & Uninstall Tunnel"
-    echo "  5) Optimize Existing Tunnel (speed & zero-loss tuning)"
+    echo "  5) Optimize Existing Tunnel (speed & latency tuning)"
     echo "  6) Change Tunnel Protocol / Transport (33 protocols)"
     echo "  7) Test & Rank Protocols (Live Speed & Ping Benchmark)"
     echo "  8) Update WaterWall Core (latest release)"
