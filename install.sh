@@ -2,8 +2,8 @@
 # Linux/systemd. Run with Bash. Interactive installation requires a terminal.
 # bash install.sh test     (offline checks without root)
 # sudo bash install.sh    (interactive installer)
-# Options are environment variables, so the original prompts stay unchanged.
-# WW_TRANSPORT=tcp|mux|ws|http1|http2|preconnect (Direct only for preconnect).
+# Select the protocol after choosing the mode. Status > p changes it in place.
+# Numbering: 1 TCP, 2 Credit Mux, 3 WebSocket, 4 HTTP/1.1, 5 HTTP/2, 6 Direct PreConnect.
 # WORKERS=1 MIN_UNUSED=4 WW_LISTEN_ADDR=:: WW_HEALTH_PORT=19099
 # Both hosts use the same transport, port order, mode, UDP setting and base.
 # Health uses base TCP between hosts and a free loopback port on each host.
@@ -111,6 +111,7 @@ def build(c):
                 if j+1<len(seq):node['next']=prefix+str(j+1)
                 nodes.append(node)
         enc=[];dec=[]
+        spare=c['spare'] if i else 1
         if not udp or rev:
             if tr=='mux':
                 enc=[('MuxClient',{'mode':'counter','connection-capacity':32,'flow-control':'credit'})]
@@ -119,7 +120,11 @@ def build(c):
                 opts={'http-version':2 if tr=='http2' else 1,'host':'waterwall.local','path':'/','websocket':tr=='ws','method':'GET' if tr=='ws' else 'POST'}
                 enc=[('HttpClient',dict(opts,scheme='http',port=t))];dec=[('HttpServer',opts)]
             elif tr=='preconnect':
-                enc=[('PreConnectClient',{'minimum-unused':c['spare']})];dec=[('PreConnectServer',{})]
+                enc=[('PreConnectClient',{'minimum-unused':spare})];dec=[('PreConnectServer',{})]
+        if not rev and not udp and tr in ('ws','http1','http2'):
+            # Warm the TCP carrier only. The HTTP handshake still belongs to each user.
+            enc.append(('PreConnectClient',{'minimum-unused':spare,'unused-timeout-ms':40000}))
+            dec.insert(0,('PreConnectServer',{}))
         if not rev:
             chain('d',[app]+enc+[wire] if iran else [wire]+dec+[app])
         else:
@@ -132,7 +137,7 @@ def build(c):
                 nodes[-1]['next']='b0'
             else:
                 chain('a',[left]+([('UdpOverTcpServer',{})] if udp else [])+[app])
-                chain('b',[right,('ReverseClient',{'minimum-unused':c['spare']})]+enc+[wire])
+                chain('b',[right,('ReverseClient',{'minimum-unused':spare})]+enc+[wire])
         name='config_'+proto.lower()+'_'+str(p)
         files[name+'.json']={'name':name,'config-version':1,'nodes':nodes}
     c.update(sockets=sockets,links=links)
@@ -241,20 +246,21 @@ WantedBy=multi-user.target
 """
 def pid(service=WW):
     return sp.check_output(['systemctl','show','-p','MainPID','--value',service],text=True,timeout=5).strip()
-def rows(args):
-    data=sp.check_output(['ss','-HnOp'+args],text=True,timeout=8)
+def rows(args,*filters):
+    data=sp.check_output(['ss','-HnOp'+args,*filters],text=True,timeout=8)
     return [s.split() for s in data.splitlines() if s.strip()]
 def port(a):return a.rsplit(':',1)[-1]
 def missing(c):
     proc=pid()
     if not proc.isdigit() or proc=='0':return ['no process']
+    if not c['sockets']:return []
     have={(r[0],port(r[4])) for r in rows('ltu') if len(r)>5 and 'pid='+proc+',' in ' '.join(r[6:])}
     return [k+'/'+str(p) for k,p,*_ in c['sockets'] if (k,str(p)) not in have]
 def absent_links(c):
     if not c['links']:return []
     proc=pid()
     found=set()
-    for r in rows('t'):
+    for r in rows('t','dst',c['peer']):
         # TCP only: ss omits the Netid column on some distributions.
         if r[0]=='tcp':r=r[1:]
         if len(r)>=6 and r[0]=='ESTAB' and 'pid='+proc+',' in ' '.join(r[5:]):
@@ -266,7 +272,13 @@ def echo_server(sock):
         with sock.accept()[0] as conn:
             try:
                 conn.settimeout(2)
-                b=conn.recv(16,socket.MSG_WAITALL)
+                b=b''
+                deadline=time.monotonic()+2
+                while len(b)<16 and time.monotonic()<deadline:
+                    conn.settimeout(max(.01,deadline-time.monotonic()))
+                    part=conn.recv(16-len(b))
+                    if not part:break
+                    b+=part
                 if len(b)==16:conn.sendall(b)
             except OSError:pass
 def probe(p):
@@ -358,9 +370,42 @@ def auto_bind():
             if not s.getsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY):return '::'
     except OSError:pass
     return '0.0.0.0'
-def configured(role,mode,raw,base,peer,udp,old=None):
+PROTOCOLS=(('tcp','TCP'),('mux','Mux (Credit)'),('ws','WebSocket'),('http1','HTTP/1.1'),
+           ('http2','HTTP/2'),('preconnect','TCP + PreConnect (client sends first, not SSH/SMTP)'))
+def choose_protocol(mode,current='tcp',changing=False):
+    choices=PROTOCOLS if mode=='direct' else PROTOCOLS[:-1]
+    default=next((i for i,(name,_) in enumerate(choices,1) if name==current),1)
+    print('\nTunnel protocol ('+mode.title()+'):')
+    for i,(name,label) in enumerate(choices,1):
+        print(f'  {i}) {label}'+('  [current]' if changing and name==current else ''))
+    if changing:print('  0) Back')
+    print('Use the same protocol number on BOTH hosts.')
+    while True:
+        n=ask('Select protocol',default)
+        if changing and n=='0':return None
+        if n in [str(i) for i in range(1,len(choices)+1)]:return choices[int(n)-1][0]
+        print('Invalid protocol number.')
+def change_protocol():
+    managed=LIVE.is_symlink()
+    if managed:
+        c=readstate()
+    else:
+        o=legacy()
+        require(o.get('ROLE') in ('server','client') and o.get('UDP') in ('0','1'),'Invalid saved state')
+        c=configured('iran' if o['ROLE']=='server' else 'foreign',o['MODE'],o['PORTS'],o['BASE'],o.get('PEER',''),'y' if o['UDP']=='1' else 'n',transport='tcp')
+        c['version']=version()
+    tr=choose_protocol(c['mode'],c['transport'],True)
+    if not tr or tr==c['transport']:
+        print('No changes.');return
+    print(c['role'],c['mode'],c['transport'],'->',tr,'ports',c['ports'])
+    print('Existing connections will close. Change BOTH hosts. Service resumes when the protocols match.')
+    if not yn('Change protocol and restart this host?'):return
+    c['transport']=tr
+    install(c,True,switch_only=managed)
+    print('Local protocol changed to',tr,'. Match the other host and check Status on Iran.')
+def configured(role,mode,raw,base,peer,udp,old=None,transport=None):
     old=old or {}
-    tr=os.getenv('WW_TRANSPORT',old.get('transport','tcp')).lower()
+    tr=transport or old.get('transport','tcp')
     tr={'websocket':'ws','http/1.1':'http1','http/2':'http2'}.get(tr,tr)
     bind=os.getenv('WW_LISTEN_ADDR',old.get('bind',auto_bind()))
     spare=os.getenv('MIN_UNUSED',old.get('spare',4))
@@ -395,6 +440,7 @@ def configure(role):
         if not yn('Overwrite it with a new configuration?'):return
     print('\nTunnel mode:\n  1) Reverse  (Kharej connects to Iran)  [recommended]\n  2) Direct   (Iran connects to Kharej)')
     mode='direct' if ask('Select',1)=='2' else 'reverse'
+    transport=choose_protocol(mode)
     if not server:print('Use EXACTLY the same mode, ports (same order), UDP option and base port as the Iran server.')
     while True:
         raw=ask('Ports to forward, comma separated (e.g. 443,8080,2053)')
@@ -418,7 +464,7 @@ def configure(role):
             if not ip.is_unspecified and not ip.is_multicast and '%' not in peer:break
         except ValueError:pass
         print('Invalid IP address.')
-    c=configured(role,mode,raw,base,peer,udp)
+    c=configured(role,mode,raw,base,peer,udp,transport=transport)
     if server:
         proc=pid() if active(WW) else '0'
         conflicts=[r[4] for r in rows('ltu') if len(r)>5 and port(r[4]) in set(map(str,a))
@@ -463,8 +509,13 @@ def show_status():
     for r in rows('ltu'):
         if 'pid='+proc+',' in ' '.join(r):print(' '.join(r))
     print('Established tunnel connections:',sum('pid='+proc+',' in ' '.join(r) and 'ESTAB' in r for r in rows('t')))
+    print('  p) Change protocol (no reinstall)')
     print('  r) Restart service   l) Live log   Enter) Back')
     key=input('> ').strip().lower()
+    if key=='p':
+        change_protocol()
+        input('Press Enter to continue...')
+        return
     if key=='r':
         ctl('restart',*([WW,WD] if LIVE.is_symlink() else [WW]))
         print('Restarted.')
@@ -541,7 +592,7 @@ def check_binds(c):
                 if proto=='tcp':sock.listen(1)
         except OSError as e:
             raise ValueError(f'Cannot bind {proto} {addr} port {p}: {e}') from e
-def install(c,reuse=False):
+def install(c,reuse=False,switch_only=False):
     prepare_dirs()
     files=build(c)
     if c['role']=='foreign':
@@ -567,17 +618,22 @@ def install(c,reuse=False):
         (stage/'libs').mkdir()
         if reuse:
             src=LIVE if previous else ROOT
-            shutil.copy2(src/'Waterwall',stage/'Waterwall')
+            if switch_only:
+                require(previous and previous.parent==HOME and (src/'Waterwall').is_file(),'Invalid existing release')
+                os.link(src/'Waterwall',stage/'Waterwall')
+            else:shutil.copy2(src/'Waterwall',stage/'Waterwall')
             if (src/'libs').is_dir():shutil.copytree(src/'libs',stage/'libs',dirs_exist_ok=True)
             (stage/'VERSION').write_text(c['version'])
         else:
             core(stage);c['version']=(stage/'VERSION').read_text().strip()
         for k,v in files.items():(stage/k).write_text(json.dumps(v,indent=2))
-        c['installed']=datetime.datetime.now().astimezone().isoformat()
+        c['updated']=datetime.datetime.now().astimezone().isoformat()
+        if not switch_only:c['installed']=c['updated']
         (stage/'state.json').write_text(json.dumps(c))
         (stage/'manager.py').write_bytes(PROGRAM)
         (stage/'log').symlink_to('/var/log/waterwall-v2')
         for f in stage.rglob('*'):
+            if switch_only and f==stage/'Waterwall':continue
             if not f.is_symlink():f.chmod(0o755 if f.is_dir() or f.name=='Waterwall' else 0o644)
         (stage/'state.json').chmod(0o600)
         (stage/'manager.py').chmod(0o600)
@@ -591,7 +647,8 @@ def install(c,reuse=False):
             check_binds(c)
             switch(stage)
             for u in units:write(UNITS/u,unit(u==WD).encode())
-            ctl('daemon-reload');ctl('enable',*units)
+            ctl('daemon-reload')
+            if not switch_only:ctl('enable',*units)
             for u in units:ctl('start',u)
             first=pid();watchpid=pid(WD);time.sleep(3)
             deadline=time.monotonic()+12
@@ -612,7 +669,7 @@ def install(c,reuse=False):
                 if was:ctl('start',u)
             raise
         print('Local startup passed. Configure both hosts and check status.')
-        firewall(c)
+        if not switch_only:firewall(c)
         if previous and previous.parent==HOME and previous.name.startswith('release-'):
             for old in HOME.glob('release-*'):
                 if old not in (previous,stage) and old.is_dir() and not old.is_symlink():
