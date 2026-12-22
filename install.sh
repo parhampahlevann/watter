@@ -161,6 +161,10 @@ def core(dest):
                 out.parent.mkdir(parents=True,exist_ok=True);out.write_bytes(z.read(n))
     archive.unlink()
 def unit(watch):
+    # The root watchdog can access the private directory. Give the
+    # unprivileged core a read-only mount of the active release only.
+    work=LIVE if watch else P('/run/ww-managed-core-v2')
+    mount='' if watch else f'BindReadOnlyPaths={LIVE}:{work}'
     extra='' if watch else '''DynamicUser=yes
 User=wwmanaged
 LogsDirectory=waterwall-v2
@@ -170,7 +174,7 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 '''
-    cmd='/usr/bin/python3 -I -u '+str(LIVE)+'/manager.py watch' if watch else str(LIVE)+'/Waterwall'
+    cmd='/usr/bin/python3 -I -u '+str(LIVE)+'/manager.py watch' if watch else str(work)+'/Waterwall'
     return f"""[Unit]
 Description=WaterWall {'watchdog' if watch else 'tunnel'}
 After=network-online.target {'waterwall.service' if watch else ''}
@@ -178,7 +182,8 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 [Service]
 Type=simple
-WorkingDirectory={LIVE}
+{mount}
+WorkingDirectory={work}
 ExecStart={cmd}
 Restart=always
 RestartSec=2
@@ -367,6 +372,8 @@ def install(c,reuse=False):
         (stage/'log').symlink_to('/var/log/waterwall-v2')
         for f in stage.rglob('*'):
             if not f.is_symlink():f.chmod(0o755 if f.is_dir() or f.name=='Waterwall' else 0o644)
+        (stage/'state.json').chmod(0o600)
+        (stage/'manager.py').chmod(0o600)
         stage.chmod(0o755)
         if before[WW][0] and not previous:
             write(stage/'legacy.service',before[WW][0])
@@ -446,7 +453,15 @@ def tests():
     assert [t for t in range(0,110,5) if r.step(True,t)]==[10,40,100]
     for i in range(6):r.step(False,110+i)
     assert r.delay==30 and not r.fail
+    assert 'BindReadOnlyPaths='+str(LIVE)+':/run/ww-managed-core-v2' in unit(False)
+    assert 'ExecStart=/run/ww-managed-core-v2/Waterwall' in unit(False)
+    assert 'BindReadOnlyPaths=' not in unit(True)
     print(n,'configuration cases, invalid inputs and recovery policy passed')
+def prepare_dirs():
+    # Keep existing modes untouched. Never follow a symlink as a managed root.
+    for d in (ROOT,HOME):
+        d.mkdir(exist_ok=True,mode=0o700)
+        require(not d.is_symlink() and d.is_dir() and d.stat().st_uid==0 and not d.stat().st_mode&0o022,'Unsafe directory '+str(d))
 def main():
     arg=sys.argv[1] if len(sys.argv)>1 else ''
     require(sys.version_info>=(3,8),'Python 3.8+ required')
@@ -463,10 +478,7 @@ def main():
     require(shutil.which('ss'),'Missing ss. Install iproute2 first.')
     require(os.access('/usr/bin/python3',os.X_OK),'Missing /usr/bin/python3 for watchdog')
     os.umask(0o022)
-    for d in (ROOT,HOME):
-        d.mkdir(exist_ok=True,mode=0o755)
-        require(not d.is_symlink() and d.stat().st_uid==0 and not d.stat().st_mode&0o022,'Unsafe directory '+str(d))
-        require(d.stat().st_mode&1,'DynamicUser needs directory traversal on '+str(d))
+    prepare_dirs()
     lock=P('/run/waterwall-manager.lock').open('a')
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     while True:
