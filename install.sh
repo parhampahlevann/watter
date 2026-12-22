@@ -1,18 +1,34 @@
 #!/usr/bin/env bash
-# Linux/systemd. Run from a saved file, not a pipe.
-# bash waterwall-final.sh test     (offline checks without root)
-# sudo bash waterwall-final.sh    (interactive installer)
+# Linux/systemd. Run with Bash. Interactive installation requires a terminal.
+# bash install.sh test     (offline checks without root)
+# sudo bash install.sh    (interactive installer)
 # Health uses base TCP between hosts and loopback port 19099 on each host.
 # HTTP/WS and Mux do not encrypt payloads. Protect application traffic.
 set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 command -v python3 >/dev/null || { echo "Install Python 3.8+ first"; exit 1; }
-exec python3 -I -u - "$0" "$@" 3<&0 <<'PY'
+# Keep program bytes separate from menu input, including bash -s and /dev/fd paths.
+exec python3 -I -u -c '
+import sys, os
+PROGRAM=sys.stdin.buffer.read()
+if not PROGRAM.rstrip().endswith(b"# END OF WATERWALL MANAGER"):
+    sys.exit("Incomplete installer. Download the raw install.sh again.")
+os.dup2(3,0)
+os.close(3)
+sys.stdin=open(0,"r",closefd=False)
+if len(sys.argv)==1 and not sys.stdin.isatty():
+    try:
+        terminal=os.open("/dev/tty",os.O_RDONLY)
+        os.dup2(terminal,0)
+        os.close(terminal)
+    except OSError:
+        sys.exit("Interactive terminal required. Save install.sh, then run sudo bash install.sh in an SSH terminal.")
+exec(compile(PROGRAM,"install.sh","exec"))
+' "$@" 3<&0 <<'PY'
 import os,sys,shutil,json,ipaddress,hashlib,zipfile,platform,subprocess as sp
 import tempfile,time,socket,threading,fcntl,secrets,datetime,re
 from pathlib import Path as P
-sys.stdin=os.fdopen(3)
-SELF=P(sys.argv[1]).resolve()
+
 ROOT=P('/etc/waterwall')
 HOME=ROOT/'managed-v2'
 LIVE=HOME/'current'
@@ -154,7 +170,7 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 '''
-    cmd='/bin/bash '+str(LIVE)+'/manager.sh watch' if watch else str(LIVE)+'/Waterwall'
+    cmd='/usr/bin/python3 -I -u '+str(LIVE)+'/manager.py watch' if watch else str(LIVE)+'/Waterwall'
     return f"""[Unit]
 Description=WaterWall {'watchdog' if watch else 'tunnel'}
 After=network-online.target {'waterwall.service' if watch else ''}
@@ -347,7 +363,7 @@ def install(c,reuse=False):
         for k,v in files.items():(stage/k).write_text(json.dumps(v,indent=2))
         c['installed']=datetime.datetime.now().astimezone().isoformat()
         (stage/'state.json').write_text(json.dumps(c))
-        shutil.copyfile(SELF,stage/'manager.sh')
+        (stage/'manager.py').write_bytes(PROGRAM)
         (stage/'log').symlink_to('/var/log/waterwall-v2')
         for f in stage.rglob('*'):
             if not f.is_symlink():f.chmod(0o755 if f.is_dir() or f.name=='Waterwall' else 0o644)
@@ -432,12 +448,20 @@ def tests():
     assert r.delay==30 and not r.fail
     print(n,'configuration cases, invalid inputs and recovery policy passed')
 def main():
-    arg=sys.argv[2] if len(sys.argv)>2 else ''
+    arg=sys.argv[1] if len(sys.argv)>1 else ''
     require(sys.version_info>=(3,8),'Python 3.8+ required')
     if arg=='test':tests();return
-    require(os.geteuid()==0,'Use sudo bash waterwall-final.sh')
+    if arg=='doctor':
+        print('Python',sys.version.split()[0], 'CPU',platform.machine())
+        print('Root',os.geteuid()==0,'systemd running',P('/run/systemd/system').is_dir(),'Terminal',sys.stdin.isatty())
+        for cmd in ('bash','python3','systemctl','ss','curl'):print(cmd,shutil.which(cmd) or 'missing')
+        return
+    require(arg in ('','watch'),'Usage: bash install.sh [test|doctor]')
+    require(os.geteuid()==0,'Use sudo bash install.sh')
     if arg=='watch':watch(readstate());return
-    require(P('/run/systemd/system').is_dir() and shutil.which('ss'),'Requires Linux systemd and iproute2 (ss)')
+    require(P('/run/systemd/system').is_dir() and shutil.which('systemctl'),'systemd is not running on this host')
+    require(shutil.which('ss'),'Missing ss. Install iproute2 first.')
+    require(os.access('/usr/bin/python3',os.X_OK),'Missing /usr/bin/python3 for watchdog')
     os.umask(0o022)
     for d in (ROOT,HOME):
         d.mkdir(exist_ok=True,mode=0o755)
@@ -474,4 +498,5 @@ if __name__=='__main__':
     try:main()
     except (KeyboardInterrupt,EOFError):sys.exit(130)
     except Exception as e:sys.exit(str(e))
+# END OF WATERWALL MANAGER
 PY
