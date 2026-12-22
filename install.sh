@@ -10,9 +10,19 @@
 WW_DIR="${WW_DIR:-/etc/waterwall}"
 SERVICE_NAME="waterwall"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+GRE_SERVICE_NAME="waterwall-gre"
+GRE_SERVICE_FILE="/etc/systemd/system/${GRE_SERVICE_NAME}.service"
 STATE_FILE="${WW_DIR}/tunnel.env"
 REPO="radkesvat/WaterWall"
 MAX_PORTS=400
+
+# Tunnel network layer: "default" (direct IP<->IP) or "gre" (10.10.10.1 <-> 10.10.10.2 over GRE)
+LINK_MODE="${LINK_MODE:-default}"
+GRE_IFACE="${GRE_IFACE:-ww-gre0}"
+GRE_LOCAL_IP="${GRE_LOCAL_IP:-}"
+GRE_SERVER_IP="${GRE_SERVER_IP:-10.10.10.1}"
+GRE_CLIENT_IP="${GRE_CLIENT_IP:-10.10.10.2}"
+GRE_MTU="${GRE_MTU:-1420}"
 
 # Minimum warm spare pool size per worker for Reverse / PreConnect 0-RTT (auto-scaled up per protocol).
 MIN_UNUSED="${MIN_UNUSED:-16}"
@@ -55,7 +65,7 @@ require_root() {
 
 install_deps() {
   local missing_cmds=() pkg_list=() c
-  for c in curl unzip jq openssl ss sysctl; do
+  for c in curl unzip jq openssl ss ip sysctl; do
     command -v "$c" >/dev/null 2>&1 || missing_cmds+=("$c")
   done
   [[ ${#missing_cmds[@]} -eq 0 ]] && return 0
@@ -63,7 +73,7 @@ install_deps() {
   if command -v apt-get >/dev/null 2>&1; then
     for c in "${missing_cmds[@]}"; do
       case "$c" in
-        ss)     pkg_list+=("iproute2") ;;
+        ss|ip)  pkg_list+=("iproute2") ;;
         sysctl) pkg_list+=("procps") ;;
         *)      pkg_list+=("$c") ;;
       esac
@@ -75,7 +85,7 @@ install_deps() {
   elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
     for c in "${missing_cmds[@]}"; do
       case "$c" in
-        ss)     pkg_list+=("iproute") ;;
+        ss|ip)  pkg_list+=("iproute") ;;
         sysctl) pkg_list+=("procps-ng") ;;
         *)      pkg_list+=("$c") ;;
       esac
@@ -90,7 +100,7 @@ install_deps() {
   elif command -v apk >/dev/null 2>&1; then
     for c in "${missing_cmds[@]}"; do
       case "$c" in
-        ss)     pkg_list+=("iproute2") ;;
+        ss|ip)  pkg_list+=("iproute2") ;;
         sysctl) pkg_list+=("procps") ;;
         *)      pkg_list+=("$c") ;;
       esac
@@ -526,13 +536,25 @@ json_escape() {
   printf '%s' "$s"
 }
 
-whitelist_json() {
-  local peer=$1
+whitelist_json() { # peer [bind_addr]
+  local peer=$1 bind_addr=${2:-}
   [[ -n $peer ]] || return 0
   if [[ $peer == *:* ]]; then
     printf ', "whitelist": ["%s/128"]' "$peer"
+  elif [[ -n $bind_addr && $bind_addr != *:* ]]; then
+    printf ', "whitelist": ["%s/32"]' "$peer"
   else
     printf ', "whitelist": ["%s/32", "::ffff:%s/128"]' "$peer" "$peer"
+  fi
+}
+
+carrier_udp_mtus() { # sets UDP_CARRIER_MTU and QUIC_CARRIER_MTU safely inside link MTU
+  UDP_CARRIER_MTU=1380
+  QUIC_CARRIER_MTU=1350
+  if [[ ${LINK_MODE:-default} == gre ]]; then
+    local gmtu=${GRE_MTU:-1420}
+    UDP_CARRIER_MTU=$(( gmtu - 80 )); (( UDP_CARRIER_MTU < 604 )) && UDP_CARRIER_MTU=604
+    QUIC_CARRIER_MTU=$(( gmtu - 120 )); (( QUIC_CARRIER_MTU < 1200 )) && QUIC_CARRIER_MTU=1200
   fi
 }
 
@@ -631,10 +653,11 @@ write_core_json() {
       *) shift ;;
     esac
   done
-  local files=("$@") list="" f splice_val=true workers_val dns_strat="prefer-ipv4"
+  local files=("$@") list="" f splice_val=true workers_val dns_strat="prefer-ipv4" core_mtu
   [[ $transport_mode == halfduplex || $transport_mode == halfduplex-quic ]] && splice_val=false
   workers_val=${workers_override:-${WORKERS:-0}}
   [[ ${IPV6:-1} == 0 ]] && dns_strat="only-ipv4"
+  core_mtu=${CORE_MTU:-$( [[ ${LINK_MODE:-default} == gre ]] && echo "${GRE_MTU:-1420}" || echo 1500 )}
   for f in "${files[@]}"; do list+="\"$f\","; done
   list=${list%,}
   cat > "$WW_DIR/core.json" <<EOF
@@ -652,7 +675,7 @@ write_core_json() {
   "misc": {
     "workers": $workers_val,
     "ram-profile": "server",
-    "mtu": 1500,
+    "mtu": $core_mtu,
     "splice": $splice_val,
     "tcp-tune": true,
     "try-enabling-bbr": true,
@@ -678,15 +701,17 @@ responder_carrier_nodes() { # t udn wl transport target_node
   dns_strat=$( [[ ${IPV6:-1} == 0 ]] && echo "only-ipv4" || echo "prefer-ipv4" )
 
   local large_buf; large_buf=$(sock_large_buf_val)
+  local listen_bind=${TUNNEL_LISTEN_ADDR:-$LISTEN_ADDR}
+  carrier_udp_mtus
   # TCP sockets omit setsockopt SO_SNDBUF/RCVBUF lock so Linux BBR + tcp_rmem/tcp_wmem autotuning prevents upload bufferbloat.
   local tcp_buf='"nodelay": true, "large-send-buffer": false, "large-recv-buffer": false'
   local udp_buf="\"large-send-buffer\": $large_buf, \"large-recv-buffer\": $large_buf"
-  # High-BDP zero-collapse KCP: 8192 window (~11 MiB/session), 20ms minRTO, 4096 initial cwnd, instant ACK, 1380 MTU.
-  local kcp_opt='"kcp-nodelay": true, "kcp-interval-ms": 10, "kcp-resend": 2, "kcp-no-congestion-control": true, "kcp-send-window": 8192, "kcp-recv-window": 8192, "kcp-initial-cwnd": 4096, "kcp-rx-minrto-ms": 20, "kcp-ack-batch": 1, "kcp-send-buffer-limit": 0, "send-mtu": 1380'
+  # High-BDP zero-collapse KCP: 8192 window (~11 MiB/session), 20ms minRTO, 4096 initial cwnd, instant ACK.
+  local kcp_opt="\"kcp-nodelay\": true, \"kcp-interval-ms\": 10, \"kcp-resend\": 2, \"kcp-no-congestion-control\": true, \"kcp-send-window\": 8192, \"kcp-recv-window\": 8192, \"kcp-initial-cwnd\": 4096, \"kcp-rx-minrto-ms\": 20, \"kcp-ack-batch\": 1, \"kcp-send-buffer-limit\": 0, \"send-mtu\": $UDP_CARRIER_MTU"
   # GNS with 0us Nagle delay (instant TX) and max warning-free 9 MiB send buffer budget.
-  local gns_opt="\"send-mtu\": 1380, \"send-rate\": ${GNS_RATE:-104857600}, \"nagle-time-us\": 0, \"send-buffer-limit\": 9437184, \"receive-buffer-limit\": 33554432, \"carrier-queue-limit\": 8192"
-  local enet_opt='"send-mtu": 1380, "incoming-bandwidth": 0, "outgoing-bandwidth": 0, "send-buffer-limit": 33554432, "receive-buffer-limit": 33554432, "carrier-queue-limit": 8192'
-  local quic_opt="\"cert-file\": \"$cert_esc\", \"key-file\": \"$key_esc\", \"protocol\": \"h3\", \"max-packet-size\": 1350, \"receive-window-bytes\": 16777216, \"max-buffered-bytes\": 67108864, \"max-buffered-buffers\": 8192, \"idle-timeout-ms\": 90000"
+  local gns_opt="\"send-mtu\": $UDP_CARRIER_MTU, \"send-rate\": ${GNS_RATE:-104857600}, \"nagle-time-us\": 0, \"send-buffer-limit\": 9437184, \"receive-buffer-limit\": 33554432, \"carrier-queue-limit\": 8192"
+  local enet_opt="\"send-mtu\": $UDP_CARRIER_MTU, \"incoming-bandwidth\": 0, \"outgoing-bandwidth\": 0, \"send-buffer-limit\": 33554432, \"receive-buffer-limit\": 33554432, \"carrier-queue-limit\": 8192"
+  local quic_opt="\"cert-file\": \"$cert_esc\", \"key-file\": \"$key_esc\", \"protocol\": \"h3\", \"max-packet-size\": $QUIC_CARRIER_MTU, \"receive-window-bytes\": 16777216, \"max-buffered-bytes\": 67108864, \"max-buffered-buffers\": 8192, \"idle-timeout-ms\": 90000"
 
   case "$tr" in
     keepalive)
@@ -694,7 +719,7 @@ responder_carrier_nodes() { # t udn wl transport target_node
     { "name": "ka_s", "type": "KeepAliveServer",
       "settings": {}, "next": "$target" },
     { "name": "peer_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "ka_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $tcp_buf$wl }, "next": "ka_s" }
 EOF
       ;;
     fisher)
@@ -702,7 +727,7 @@ EOF
     { "name": "fisher_s", "type": "ConnectionFisherServer",
       "settings": {}, "next": "$target" },
     { "name": "peer_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "fisher_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $tcp_buf$wl }, "next": "fisher_s" }
 EOF
       ;;
     kcp)
@@ -710,7 +735,7 @@ EOF
     { "name": "kcp_s", "type": "KcpServer",
       "settings": { "fec": false, $kcp_opt }, "next": "$target" },
     { "name": "peer_in", "type": "UdpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $udp_buf$wl }, "next": "kcp_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $udp_buf$wl }, "next": "kcp_s" }
 EOF
       ;;
     kcp-fec)
@@ -718,7 +743,7 @@ EOF
     { "name": "kcp_s", "type": "KcpServer",
       "settings": { "fec": true, "fec-data-shards": ${FEC_DATA:-10}, "fec-parity-shards": ${FEC_PARITY:-3}, $kcp_opt }, "next": "$target" },
     { "name": "peer_in", "type": "UdpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $udp_buf$wl }, "next": "kcp_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $udp_buf$wl }, "next": "kcp_s" }
 EOF
       ;;
     kcp-obfs)
@@ -728,7 +753,7 @@ EOF
     { "name": "obf_s", "type": "ObfuscatorServer",
       "settings": { "method": "xor", "xor_key": ${OBFS_KEY:-165}, "skip": "none", "tls_record_header": false }, "next": "kcp_s" },
     { "name": "peer_in", "type": "UdpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $udp_buf$wl }, "next": "obf_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $udp_buf$wl }, "next": "obf_s" }
 EOF
       ;;
     kcp-tls)
@@ -738,7 +763,7 @@ EOF
     { "name": "kcp_s", "type": "KcpServer",
       "settings": { "fec": false, $kcp_opt }, "next": "tls_s" },
     { "name": "peer_in", "type": "UdpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $udp_buf$wl }, "next": "kcp_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $udp_buf$wl }, "next": "kcp_s" }
 EOF
       ;;
     gns)
@@ -746,7 +771,7 @@ EOF
     { "name": "gns_s", "type": "GnsServer",
       "settings": { $gns_opt }, "next": "$target" },
     { "name": "peer_in", "type": "UdpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $udp_buf$wl }, "next": "gns_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $udp_buf$wl }, "next": "gns_s" }
 EOF
       ;;
     gns-obfs)
@@ -756,7 +781,7 @@ EOF
     { "name": "obf_s", "type": "ObfuscatorServer",
       "settings": { "method": "xor", "xor_key": ${OBFS_KEY:-165}, "skip": "none", "tls_record_header": false }, "next": "gns_s" },
     { "name": "peer_in", "type": "UdpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $udp_buf$wl }, "next": "obf_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $udp_buf$wl }, "next": "obf_s" }
 EOF
       ;;
     enet)
@@ -764,7 +789,7 @@ EOF
     { "name": "enet_s", "type": "EnetServer",
       "settings": { $enet_opt }, "next": "$target" },
     { "name": "peer_in", "type": "UdpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $udp_buf$wl }, "next": "enet_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $udp_buf$wl }, "next": "enet_s" }
 EOF
       ;;
     quic)
@@ -772,7 +797,7 @@ EOF
     { "name": "quic_s", "type": "QuicServer",
       "settings": { $quic_opt }, "next": "$target" },
     { "name": "peer_in", "type": "UdpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $udp_buf$wl }, "next": "quic_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $udp_buf$wl }, "next": "quic_s" }
 EOF
       ;;
     stripe)
@@ -780,7 +805,7 @@ EOF
     { "name": "stripe_s", "type": "ConnectionStripeServer",
       "settings": { "max-connections": 32, "receive-window-bytes": 16777216, "max-buffered-bytes": 67108864 }, "next": "$target" },
     { "name": "peer_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "stripe_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $tcp_buf$wl }, "next": "stripe_s" }
 EOF
       ;;
     stripe-tls)
@@ -790,7 +815,7 @@ EOF
     { "name": "tls_s", "type": "TlsServer",
       "settings": { "cert-file": "$cert_esc", "key-file": "$key_esc", "select-alpns": ["h2", "http/1.1"], "session-cache": "builtin", "session-tickets": true }, "next": "stripe_s" },
     { "name": "peer_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "tls_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $tcp_buf$wl }, "next": "tls_s" }
 EOF
       ;;
     halfduplex)
@@ -798,13 +823,13 @@ EOF
     { "name": "hd_s_up", "type": "HalfDuplexServer",
       "settings": {}, "next": "$target" },
     { "name": "peer_in_up", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "hd_s_up" },
+      "settings": { "address": "$listen_bind", "port": $t, $tcp_buf$wl }, "next": "hd_s_up" },
     { "name": "hd_s_dn", "type": "HalfDuplexServer",
       "settings": { "pair": "hd_s_up" } },
     { "name": "kcp_s_dn", "type": "KcpServer",
       "settings": { "fec": false, $kcp_opt }, "next": "hd_s_dn" },
     { "name": "peer_in_dn", "type": "UdpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $udn, $udp_buf$wl }, "next": "kcp_s_dn" }
+      "settings": { "address": "$listen_bind", "port": $udn, $udp_buf$wl }, "next": "kcp_s_dn" }
 EOF
       ;;
     halfduplex-quic)
@@ -814,13 +839,13 @@ EOF
     { "name": "tls_s_up", "type": "TlsServer",
       "settings": { "cert-file": "$cert_esc", "key-file": "$key_esc", "select-alpns": ["http/1.1"], "session-cache": "builtin", "session-tickets": true }, "next": "hd_s_up" },
     { "name": "peer_in_up", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "tls_s_up" },
+      "settings": { "address": "$listen_bind", "port": $t, $tcp_buf$wl }, "next": "tls_s_up" },
     { "name": "hd_s_dn", "type": "HalfDuplexServer",
       "settings": { "pair": "hd_s_up" } },
     { "name": "quic_s_dn", "type": "QuicServer",
       "settings": { $quic_opt }, "next": "hd_s_dn" },
     { "name": "peer_in_dn", "type": "UdpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $udn, $udp_buf$wl }, "next": "quic_s_dn" }
+      "settings": { "address": "$listen_bind", "port": $udn, $udp_buf$wl }, "next": "quic_s_dn" }
 EOF
       ;;
     bgp4)
@@ -828,7 +853,7 @@ EOF
     { "name": "bgp_s", "type": "Bgp4Server",
       "settings": {}, "next": "$target" },
     { "name": "peer_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "bgp_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $tcp_buf$wl }, "next": "bgp_s" }
 EOF
       ;;
     obfs)
@@ -836,7 +861,7 @@ EOF
     { "name": "obf_s", "type": "ObfuscatorServer",
       "settings": { "method": "xor", "xor_key": ${OBFS_KEY:-165}, "skip": "none", "tls_record_header": true }, "next": "$target" },
     { "name": "peer_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "obf_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $tcp_buf$wl }, "next": "obf_s" }
 EOF
       ;;
     encryption)
@@ -844,7 +869,7 @@ EOF
     { "name": "enc_s", "type": "EncryptionServer",
       "settings": { "algorithm": "chacha20-poly1305", "password": "$sec_esc", "salt": "ww-tunnel", "kdf-iterations": 1000, "max-frame-size": 16356 }, "next": "$target" },
     { "name": "peer_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "enc_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $tcp_buf$wl }, "next": "enc_s" }
 EOF
       ;;
     encryption-aes)
@@ -852,7 +877,7 @@ EOF
     { "name": "enc_s", "type": "EncryptionServer",
       "settings": { "algorithm": "aes-256-gcm", "password": "$sec_esc", "salt": "ww-tunnel", "kdf-iterations": 1000, "max-frame-size": 16356 }, "next": "$target" },
     { "name": "peer_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "enc_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $tcp_buf$wl }, "next": "enc_s" }
 EOF
       ;;
     tls|tls-frag)
@@ -860,7 +885,7 @@ EOF
     { "name": "tls_s", "type": "TlsServer",
       "settings": { "cert-file": "$cert_esc", "key-file": "$key_esc", "select-alpns": ["h2", "http/1.1"], "session-cache": "builtin", "session-tickets": true }, "next": "$target" },
     { "name": "peer_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "tls_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $tcp_buf$wl }, "next": "tls_s" }
 EOF
       ;;
     ws)
@@ -868,7 +893,7 @@ EOF
     { "name": "ws_s", "type": "HttpServer",
       "settings": { "host": "$ws_esc", "path": "$ws_path_esc", "http-version": 1, "websocket": true }, "next": "$target" },
     { "name": "peer_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "ws_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $tcp_buf$wl }, "next": "ws_s" }
 EOF
       ;;
     wss)
@@ -878,7 +903,7 @@ EOF
     { "name": "tls_s", "type": "TlsServer",
       "settings": { "cert-file": "$cert_esc", "key-file": "$key_esc", "select-alpns": ["http/1.1"], "session-cache": "builtin", "session-tickets": true }, "next": "ws_s" },
     { "name": "peer_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "tls_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $tcp_buf$wl }, "next": "tls_s" }
 EOF
       ;;
     http2)
@@ -888,7 +913,7 @@ EOF
     { "name": "tls_s", "type": "TlsServer",
       "settings": { "cert-file": "$cert_esc", "key-file": "$key_esc", "select-alpns": ["h2"], "session-cache": "builtin", "session-tickets": true }, "next": "http_s" },
     { "name": "peer_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "tls_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $tcp_buf$wl }, "next": "tls_s" }
 EOF
       ;;
     http-split)
@@ -898,7 +923,7 @@ EOF
     { "name": "tls_s", "type": "TlsServer",
       "settings": { "cert-file": "$cert_esc", "key-file": "$key_esc", "select-alpns": ["http/1.1"], "session-cache": "builtin", "session-tickets": true }, "next": "http_s" },
     { "name": "peer_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "tls_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $tcp_buf$wl }, "next": "tls_s" }
 EOF
       ;;
     rtmp)
@@ -906,7 +931,7 @@ EOF
     { "name": "rtmp_s", "type": "RtmpServer",
       "settings": { "app": "waterwall", "stream": "tunnel", "peer-bandwidth-window": 4194304 }, "next": "$target" },
     { "name": "peer_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "rtmp_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $tcp_buf$wl }, "next": "rtmp_s" }
 EOF
       ;;
     rtmps)
@@ -916,7 +941,7 @@ EOF
     { "name": "tls_s", "type": "TlsServer",
       "settings": { "cert-file": "$cert_esc", "key-file": "$key_esc", "select-alpns": ["http/1.1"], "session-cache": "builtin", "session-tickets": true }, "next": "rtmp_s" },
     { "name": "peer_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "tls_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $tcp_buf$wl }, "next": "tls_s" }
 EOF
       ;;
     reality)
@@ -926,13 +951,13 @@ EOF
     { "name": "reality_s", "type": "RealityServer",
       "settings": { "destination": "visitor_site", "password": "$sec_esc", "algorithm": "chacha20-poly1305", "sniffing-attempts": 8, "kdf-iterations": 1000 }, "next": "$target" },
     { "name": "peer_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "reality_s" }
+      "settings": { "address": "$listen_bind", "port": $t, $tcp_buf$wl }, "next": "reality_s" }
 EOF
       ;;
     *)
       cat <<EOF
     { "name": "peer_in", "type": "TcpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, $tcp_buf$wl }, "next": "$target" }
+      "settings": { "address": "$listen_bind", "port": $t, $tcp_buf$wl }, "next": "$target" }
 EOF
       ;;
   esac
@@ -951,13 +976,14 @@ initiator_carrier_nodes() { # peer_ip t udn transport
   sc=${STRIPE_CONNS:-6}
 
   local large_buf; large_buf=$(sock_large_buf_val)
+  carrier_udp_mtus
   # Omit SO_SNDBUF/RCVBUF lock on TCP sockets so BBR + tcp_rmem/tcp_wmem autotune cleanly.
   local tcp_out='"nodelay": true, "fastopen": false, "large-send-buffer": false, "large-recv-buffer": false'
   local udp_out="\"large-send-buffer\": $large_buf, \"large-recv-buffer\": $large_buf"
-  local kcp_opt='"kcp-nodelay": true, "kcp-interval-ms": 10, "kcp-resend": 2, "kcp-no-congestion-control": true, "kcp-send-window": 8192, "kcp-recv-window": 8192, "kcp-initial-cwnd": 4096, "kcp-rx-minrto-ms": 20, "kcp-ack-batch": 1, "kcp-send-buffer-limit": 0, "send-mtu": 1380'
-  local gns_opt="\"send-mtu\": 1380, \"send-rate\": ${GNS_RATE:-104857600}, \"nagle-time-us\": 0, \"send-buffer-limit\": 9437184, \"receive-buffer-limit\": 33554432, \"carrier-queue-limit\": 8192"
-  local enet_opt='"send-mtu": 1380, "incoming-bandwidth": 0, "outgoing-bandwidth": 0, "send-buffer-limit": 33554432, "receive-buffer-limit": 33554432, "carrier-queue-limit": 8192'
-  local quic_opt="\"sni\": \"$quic_sni_esc\", \"verify\": false, \"protocol\": \"h3\", \"max-packet-size\": 1350, \"receive-window-bytes\": 16777216, \"max-buffered-bytes\": 67108864, \"max-buffered-buffers\": 8192, \"idle-timeout-ms\": 90000"
+  local kcp_opt="\"kcp-nodelay\": true, \"kcp-interval-ms\": 10, \"kcp-resend\": 2, \"kcp-no-congestion-control\": true, \"kcp-send-window\": 8192, \"kcp-recv-window\": 8192, \"kcp-initial-cwnd\": 4096, \"kcp-rx-minrto-ms\": 20, \"kcp-ack-batch\": 1, \"kcp-send-buffer-limit\": 0, \"send-mtu\": $UDP_CARRIER_MTU"
+  local gns_opt="\"send-mtu\": $UDP_CARRIER_MTU, \"send-rate\": ${GNS_RATE:-104857600}, \"nagle-time-us\": 0, \"send-buffer-limit\": 9437184, \"receive-buffer-limit\": 33554432, \"carrier-queue-limit\": 8192"
+  local enet_opt="\"send-mtu\": $UDP_CARRIER_MTU, \"incoming-bandwidth\": 0, \"outgoing-bandwidth\": 0, \"send-buffer-limit\": 33554432, \"receive-buffer-limit\": 33554432, \"carrier-queue-limit\": 8192"
+  local quic_opt="\"sni\": \"$quic_sni_esc\", \"verify\": false, \"protocol\": \"h3\", \"max-packet-size\": $QUIC_CARRIER_MTU, \"receive-window-bytes\": 16777216, \"max-buffered-bytes\": 67108864, \"max-buffered-buffers\": 8192, \"idle-timeout-ms\": 90000"
 
   local rtmp_host=$peer
   [[ $peer == *:* ]] && rtmp_host="[$peer]"
@@ -1219,7 +1245,7 @@ cfg_rev_server_tcp_smart() { # tag tunnel_port peer_ip transport use_header udn 
   local tag=$1 t=$2 peer=$3 tr=$4 use_hdr=$5 udn=$6; shift 6
   local port_expr wl="" user_next="bridge2"
   port_expr=$(json_port_expr "$@")
-  wl=$(whitelist_json "$peer")
+  wl=$(whitelist_json "$peer" "${TUNNEL_LISTEN_ADDR:-$LISTEN_ADDR}")
 
   local hdr_node=""
   if (( use_hdr )); then
@@ -1315,7 +1341,7 @@ EOF
 cfg_dir_client_tcp_smart() { # tag tunnel_port iran_ip_opt transport use_header single_port udn
   local tag=$1 t=$2 peer=$3 tr=$4 use_hdr=$5 single_p=$6 udn=$7
   local wl="" out_port="\"dest_context->port\"" after_engine="core_out" mid_nodes="" target="core_out"
-  wl=$(whitelist_json "$peer")
+  wl=$(whitelist_json "$peer" "${TUNNEL_LISTEN_ADDR:-$LISTEN_ADDR}")
   (( use_hdr )) || out_port="$single_p"
 
   if (( use_hdr )); then
@@ -1351,7 +1377,7 @@ cfg_rev_server_udp_smart() { # tag tunnel_port peer_ip transport use_header udn 
   local port_expr wl="" u2t_next="bridge2" hdr_node=""
   local large_buf; large_buf=$(sock_large_buf_val)
   port_expr=$(json_port_expr "$@")
-  wl=$(whitelist_json "$peer")
+  wl=$(whitelist_json "$peer" "${TUNNEL_LISTEN_ADDR:-$LISTEN_ADDR}")
 
   if (( use_hdr )); then
     u2t_next="hdr_c"
@@ -1450,7 +1476,7 @@ cfg_dir_client_udp_smart() { # tag tunnel_port iran_ip_opt transport use_header 
   local tag=$1 t=$2 peer=$3 tr=$4 use_hdr=$5 single_p=$6 udn=$7
   local wl="" out_port="\"dest_context->port\"" after_engine="udp_over_tcp" mid_nodes="" target="udp_over_tcp"
   local large_buf; large_buf=$(sock_large_buf_val)
-  wl=$(whitelist_json "$peer")
+  wl=$(whitelist_json "$peer" "${TUNNEL_LISTEN_ADDR:-$LISTEN_ADDR}")
   (( use_hdr )) || out_port="$single_p"
 
   if (( use_hdr )); then
@@ -1501,13 +1527,14 @@ EOF
 cfg_dir_client_udp() {
   local p=$1 t=$2 peer=$3 wl=""
   local large_buf; large_buf=$(sock_large_buf_val)
-  wl=$(whitelist_json "$peer")
+  local listen_bind=${TUNNEL_LISTEN_ADDR:-$LISTEN_ADDR}
+  wl=$(whitelist_json "$peer" "$listen_bind")
   cat <<EOF
 {
   "name": "kharej_direct_udp_$p",
   "nodes": [
     { "name": "iran_in_udp", "type": "UdpListener",
-      "settings": { "address": "$LISTEN_ADDR", "port": $t, "large-send-buffer": $large_buf, "large-recv-buffer": $large_buf$wl }, "next": "core_out_udp" },
+      "settings": { "address": "$listen_bind", "port": $t, "large-send-buffer": $large_buf, "large-recv-buffer": $large_buf$wl }, "next": "core_out_udp" },
     { "name": "core_out_udp", "type": "UdpConnector",
       "settings": { "address": "127.0.0.1", "port": $p, "large-send-buffer": $large_buf, "large-recv-buffer": $large_buf } }
   ]
@@ -1527,6 +1554,21 @@ generate_configs() {
     IPV6=0
     warn "IPv6 is not available on this kernel; public listeners stay IPv4-only (0.0.0.0)."
   fi
+
+  local peer_tunnel=$peer
+  if [[ ${LINK_MODE:-default} == gre ]]; then
+    if [[ $role == server ]]; then
+      TUNNEL_LISTEN_ADDR=${GRE_SERVER_IP:-10.10.10.1}
+      peer_tunnel=${GRE_CLIENT_IP:-10.10.10.2}
+    else
+      TUNNEL_LISTEN_ADDR=${GRE_CLIENT_IP:-10.10.10.2}
+      peer_tunnel=${GRE_SERVER_IP:-10.10.10.1}
+    fi
+    CORE_MTU=${GRE_MTU:-1420}
+  else
+    TUNNEL_LISTEN_ADDR=$LISTEN_ADDR
+    CORE_MTU=1500
+  fi
   rm -f "$WW_DIR"/config_*.json
 
   local files=() i=0 p t utp f
@@ -1535,20 +1577,20 @@ generate_configs() {
     (( ${#PORTS[@]} > 1 )) && use_hdr=1 || single_p=${PORTS[0]}
     f="config_tcp_tunnel.json"
     case "$role-$mode" in
-      server-reverse) cfg_rev_server_tcp_smart "tunnel" "$base" "$peer" "$transport" "$use_hdr" "$((base + 450))" "${PORTS[@]}" ;;
-      client-reverse) cfg_rev_client_tcp_smart "tunnel" "$base" "$peer" "$transport" "$use_hdr" "$single_p" "$((base + 450))" ;;
-      server-direct)  cfg_dir_server_tcp_smart "tunnel" "$base" "$peer" "$transport" "$use_hdr" "$((base + 450))" "${PORTS[@]}" ;;
-      client-direct)  cfg_dir_client_tcp_smart "tunnel" "$base" "$peer" "$transport" "$use_hdr" "$single_p" "$((base + 450))" ;;
+      server-reverse) cfg_rev_server_tcp_smart "tunnel" "$base" "$peer_tunnel" "$transport" "$use_hdr" "$((base + 450))" "${PORTS[@]}" ;;
+      client-reverse) cfg_rev_client_tcp_smart "tunnel" "$base" "$peer_tunnel" "$transport" "$use_hdr" "$single_p" "$((base + 450))" ;;
+      server-direct)  cfg_dir_server_tcp_smart "tunnel" "$base" "$peer_tunnel" "$transport" "$use_hdr" "$((base + 450))" "${PORTS[@]}" ;;
+      client-direct)  cfg_dir_client_tcp_smart "tunnel" "$base" "$peer_tunnel" "$transport" "$use_hdr" "$single_p" "$((base + 450))" ;;
     esac > "$WW_DIR/$f"
     files+=("$f")
 
     if [[ $udp == 1 ]]; then
       f="config_udp_tunnel.json"
       case "$role-$mode" in
-        server-reverse) cfg_rev_server_udp_smart "tunnel" "$((base + 500))" "$peer" "$transport" "$use_hdr" "$((base + 950))" "${PORTS[@]}" ;;
-        client-reverse) cfg_rev_client_udp_smart "tunnel" "$((base + 500))" "$peer" "$transport" "$use_hdr" "$single_p" "$((base + 950))" ;;
-        server-direct)  cfg_dir_server_udp_smart "tunnel" "$((base + 500))" "$peer" "$transport" "$use_hdr" "$((base + 950))" "${PORTS[@]}" ;;
-        client-direct)  cfg_dir_client_udp_smart "tunnel" "$((base + 500))" "$peer" "$transport" "$use_hdr" "$single_p" "$((base + 950))" ;;
+        server-reverse) cfg_rev_server_udp_smart "tunnel" "$((base + 500))" "$peer_tunnel" "$transport" "$use_hdr" "$((base + 950))" "${PORTS[@]}" ;;
+        client-reverse) cfg_rev_client_udp_smart "tunnel" "$((base + 500))" "$peer_tunnel" "$transport" "$use_hdr" "$single_p" "$((base + 950))" ;;
+        server-direct)  cfg_dir_server_udp_smart "tunnel" "$((base + 500))" "$peer_tunnel" "$transport" "$use_hdr" "$((base + 950))" "${PORTS[@]}" ;;
+        client-direct)  cfg_dir_client_udp_smart "tunnel" "$((base + 500))" "$peer_tunnel" "$transport" "$use_hdr" "$single_p" "$((base + 950))" ;;
       esac > "$WW_DIR/$f"
       files+=("$f")
     fi
@@ -1558,10 +1600,10 @@ generate_configs() {
       t=$((base + i))
       f="config_tcp_$p.json"
       case "$role-$mode" in
-        server-reverse) cfg_rev_server_tcp_smart "$p" "$t" "$peer" "raw" 0 0 "$p" ;;
-        client-reverse) cfg_rev_client_tcp_smart "$p" "$t" "$peer" "raw" 0 "$p" 0 ;;
-        server-direct)  cfg_dir_server_tcp_smart "$p" "$t" "$peer" "raw" 0 0 "$p" ;;
-        client-direct)  cfg_dir_client_tcp_smart "$p" "$t" "$peer" "raw" 0 "$p" 0 ;;
+        server-reverse) cfg_rev_server_tcp_smart "$p" "$t" "$peer_tunnel" "raw" 0 0 "$p" ;;
+        client-reverse) cfg_rev_client_tcp_smart "$p" "$t" "$peer_tunnel" "raw" 0 "$p" 0 ;;
+        server-direct)  cfg_dir_server_tcp_smart "$p" "$t" "$peer_tunnel" "raw" 0 0 "$p" ;;
+        client-direct)  cfg_dir_client_tcp_smart "$p" "$t" "$peer_tunnel" "raw" 0 "$p" 0 ;;
       esac > "$WW_DIR/$f"
       files+=("$f")
 
@@ -1569,14 +1611,14 @@ generate_configs() {
         f="config_udp_$p.json"
         if [[ $mode == direct ]]; then
           case "$role" in
-            server) cfg_dir_server_udp "$p" "$t" "$peer" ;;
-            client) cfg_dir_client_udp "$p" "$t" "$peer" ;;
+            server) cfg_dir_server_udp "$p" "$t" "$peer_tunnel" ;;
+            client) cfg_dir_client_udp "$p" "$t" "$peer_tunnel" ;;
           esac > "$WW_DIR/$f"
         else
           utp=$((base + 500 + i))
           case "$role" in
-            server) cfg_rev_server_udp_smart "$p" "$utp" "$peer" "raw" 0 0 "$p" ;;
-            client) cfg_rev_client_udp_smart "$p" "$utp" "$peer" "raw" 0 "$p" 0 ;;
+            server) cfg_rev_server_udp_smart "$p" "$utp" "$peer_tunnel" "raw" 0 0 "$p" ;;
+            client) cfg_rev_client_udp_smart "$p" "$utp" "$peer_tunnel" "raw" 0 "$p" 0 ;;
           esac > "$WW_DIR/$f"
         fi
         files+=("$f")
@@ -1588,18 +1630,210 @@ generate_configs() {
 }
 
 # ---------------------------------------------------------------------
-#  systemd + firewall + sysctl
+#  GRE underlay (10.10.10.1 <-> 10.10.10.2) + systemd + firewall + sysctl
 # ---------------------------------------------------------------------
+gre_vip_for_role() {
+  [[ ${1:-$ROLE} == server ]] && echo "${GRE_SERVER_IP:-10.10.10.1}" || echo "${GRE_CLIENT_IP:-10.10.10.2}"
+}
+
+gre_remote_vip_for_role() {
+  [[ ${1:-$ROLE} == server ]] && echo "${GRE_CLIENT_IP:-10.10.10.2}" || echo "${GRE_SERVER_IP:-10.10.10.1}"
+}
+
+detect_gre_local_ip() {
+  local remote=$1 ip_found="" dev=""
+  command -v ip >/dev/null 2>&1 || return 0
+  if [[ $remote == *:* ]]; then
+    ip_found=$(ip -6 -o route get "$remote" 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -n1)
+    if [[ -z $ip_found ]]; then
+      dev=$(ip -6 -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+      [[ -n $dev ]] && ip_found=$(ip -6 -o addr show dev "$dev" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)
+    fi
+  else
+    ip_found=$(ip -4 -o route get "$remote" 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -n1)
+    if [[ -z $ip_found ]]; then
+      dev=$(ip -4 -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+      [[ -n $dev ]] && ip_found=$(ip -4 -o addr show dev "$dev" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)
+    fi
+  fi
+  printf '%s' "$ip_found"
+}
+
+remove_gre_tunnel() {
+  local iface=${GRE_IFACE:-ww-gre0}
+  systemctl stop "$GRE_SERVICE_NAME" 2>/dev/null || true
+  systemctl disable "$GRE_SERVICE_NAME" >/dev/null 2>&1 || true
+  [[ -x $WW_DIR/gre-down.sh ]] && "$WW_DIR/gre-down.sh" >/dev/null 2>&1 || true
+  if command -v ip >/dev/null 2>&1; then
+    ip link set dev "$iface" down 2>/dev/null || true
+    ip tunnel del "$iface" 2>/dev/null || true
+    ip -6 tunnel del "$iface" 2>/dev/null || true
+  fi
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    ufw delete allow in on "$iface" >/dev/null 2>&1 || true
+    ufw delete allow out on "$iface" >/dev/null 2>&1 || true
+  fi
+  if command -v firewall-cmd >/dev/null 2>&1 && [[ $(firewall-cmd --state 2>/dev/null) == running ]]; then
+    firewall-cmd --permanent --zone=trusted --remove-interface="$iface" >/dev/null 2>&1 || true
+    firewall-cmd --reload >/dev/null 2>&1 || true
+  fi
+  rm -f "$GRE_SERVICE_FILE" "$WW_DIR/gre-up.sh" "$WW_DIR/gre-down.sh" /etc/modules-load.d/waterwall-gre.conf /etc/sysctl.d/99-waterwall-gre.conf
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+setup_gre_tunnel() { # role
+  local role=${1:-$ROLE}
+  local iface=${GRE_IFACE:-ww-gre0}
+  local local_u=${GRE_LOCAL_IP:-}
+  local remote_u=${PEER:-}
+  local vip; vip=$(gre_vip_for_role "$role")
+  local gmtu=${GRE_MTU:-1420}
+
+  [[ -n $remote_u ]] || { err "GRE mode requires Peer server IP."; return 1; }
+  if [[ -z $local_u ]]; then
+    local_u=$(detect_gre_local_ip "$remote_u")
+    GRE_LOCAL_IP=$local_u
+  fi
+  [[ -n $local_u ]] || { err "Could not detect local underlay IP for GRE."; return 1; }
+
+  local tun_prefix="ip tunnel" gre_mode="gre" ipt_bin="iptables"
+  if [[ $remote_u == *:* ]]; then
+    [[ $local_u == *:* ]] || { err "GRE local ($local_u) and remote ($remote_u) must match IPv6 family."; return 1; }
+    tun_prefix="ip -6 tunnel"
+    gre_mode="ip6gre"
+    ipt_bin="ip6tables"
+    modprobe ip6_gre >/dev/null 2>&1 || true
+    echo ip6_gre > /etc/modules-load.d/waterwall-gre.conf
+    if [[ ${GRE_MTU:-1420} == 1420 ]]; then
+      gmtu=1400
+      GRE_MTU=1400
+    fi
+  else
+    [[ $local_u != *:* ]] || { err "GRE local ($local_u) and remote ($remote_u) must match IPv4 family."; return 1; }
+    modprobe gre >/dev/null 2>&1 || true
+    modprobe ip_gre >/dev/null 2>&1 || true
+    printf '%s\n' "gre" "ip_gre" > /etc/modules-load.d/waterwall-gre.conf
+  fi
+
+  mkdir -p "$WW_DIR"
+  cat > "$WW_DIR/gre-up.sh" <<EOF
+#!/usr/bin/env bash
+set -u
+IFACE="$iface"
+MODE="$gre_mode"
+LOCAL_IP="$local_u"
+REMOTE_IP="$remote_u"
+VIP_CIDR="${vip}/30"
+GRE_MTU="$gmtu"
+
+if [[ \$MODE == ip6gre ]]; then
+  modprobe ip6_gre >/dev/null 2>&1 || true
+else
+  modprobe gre >/dev/null 2>&1 || true
+  modprobe ip_gre >/dev/null 2>&1 || true
+fi
+
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  ip route get "\$REMOTE_IP" >/dev/null 2>&1 && break
+  sleep 1
+done
+
+ip link set dev "\$IFACE" down 2>/dev/null || true
+ip tunnel del "\$IFACE" 2>/dev/null || true
+ip -6 tunnel del "\$IFACE" 2>/dev/null || true
+
+$tun_prefix add "\$IFACE" mode "\$MODE" local "\$LOCAL_IP" remote "\$REMOTE_IP" ttl 255 || exit 1
+ip addr replace "\$VIP_CIDR" dev "\$IFACE" || exit 1
+ip link set dev "\$IFACE" mtu "\$GRE_MTU" txqueuelen 4096 up || exit 1
+
+sysctl -w "net.ipv4.conf.\${IFACE}.rp_filter=0" "net.ipv4.conf.\${IFACE}.accept_local=0" "net.ipv4.conf.\${IFACE}.send_redirects=0" >/dev/null 2>&1 || true
+
+if command -v iptables >/dev/null 2>&1; then
+  iptables -t mangle -C POSTROUTING -o "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null \\
+    || iptables -t mangle -A POSTROUTING -o "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+fi
+if command -v "$ipt_bin" >/dev/null 2>&1; then
+  if "$ipt_bin" -L ufw-before-input -n >/dev/null 2>&1; then
+    "$ipt_bin" -C ufw-before-input -p 47 -s "\$REMOTE_IP" -j ACCEPT 2>/dev/null \\
+      || "$ipt_bin" -I ufw-before-input 1 -p 47 -s "\$REMOTE_IP" -j ACCEPT 2>/dev/null || true
+  elif "$ipt_bin" -L INPUT -n >/dev/null 2>&1; then
+    "$ipt_bin" -C INPUT -p 47 -s "\$REMOTE_IP" -j ACCEPT 2>/dev/null \\
+      || "$ipt_bin" -I INPUT 1 -p 47 -s "\$REMOTE_IP" -j ACCEPT 2>/dev/null || true
+  fi
+fi
+EOF
+  chmod 700 "$WW_DIR/gre-up.sh"
+
+  cat > "$WW_DIR/gre-down.sh" <<EOF
+#!/usr/bin/env bash
+IFACE="$iface"
+REMOTE_IP="$remote_u"
+if command -v iptables >/dev/null 2>&1; then
+  iptables -t mangle -D POSTROUTING -o "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+fi
+if command -v "$ipt_bin" >/dev/null 2>&1; then
+  "$ipt_bin" -D ufw-before-input -p 47 -s "\$REMOTE_IP" -j ACCEPT 2>/dev/null || true
+  "$ipt_bin" -D INPUT -p 47 -s "\$REMOTE_IP" -j ACCEPT 2>/dev/null || true
+fi
+ip link set dev "\$IFACE" down 2>/dev/null || true
+ip tunnel del "\$IFACE" 2>/dev/null || true
+ip -6 tunnel del "\$IFACE" 2>/dev/null || true
+exit 0
+EOF
+  chmod 700 "$WW_DIR/gre-down.sh"
+
+  cat > "$GRE_SERVICE_FILE" <<EOF
+[Unit]
+Description=WaterWall GRE Virtual Link ($iface: $vip)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$WW_DIR/gre-up.sh
+ExecStop=$WW_DIR/gre-down.sh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable "$GRE_SERVICE_NAME" >/dev/null 2>&1 || true
+  if systemctl restart "$GRE_SERVICE_NAME"; then
+    cat > /etc/sysctl.d/99-waterwall-gre.conf <<EOF
+# ---- WaterWall GRE anti-drop & virtual IP tuning ----
+net.ipv4.ip_forward = 1
+net.ipv4.ip_nonlocal_bind = 1
+net.ipv4.conf.all.rp_filter = 2
+net.ipv4.conf.default.rp_filter = 2
+net.ipv4.conf.${iface}.rp_filter = 0
+net.ipv4.conf.${iface}.send_redirects = 0
+EOF
+    sysctl -e -p /etc/sysctl.d/99-waterwall-gre.conf >/dev/null 2>&1 || true
+    ok "GRE tunnel active: $iface ($vip/30 <-> $(gre_remote_vip_for_role "$role"), MTU $gmtu)"
+  else
+    err "Failed to start $GRE_SERVICE_NAME (kernel ip_gre missing or invalid local IP '$local_u') -> journalctl -u $GRE_SERVICE_NAME -n 30"
+    return 1
+  fi
+}
+
 create_service() {
-  local extra_service=""
+  local extra_service="" unit_after="network-online.target" unit_req=""
+  if [[ ${LINK_MODE:-default} == gre ]]; then
+    unit_after="network-online.target ${GRE_SERVICE_NAME}.service"
+    unit_req="Requires=${GRE_SERVICE_NAME}.service"
+  elif [[ -f $GRE_SERVICE_FILE || -f $WW_DIR/gre-up.sh ]]; then
+    remove_gre_tunnel
+  fi
   if nice -n -10 true >/dev/null 2>&1; then
     extra_service=$'Nice=-10\nIOSchedulingClass=best-effort\nIOSchedulingPriority=0'
   fi
   cat > "$SERVICE_FILE" <<EOF
 [Unit]
 Description=WaterWall Tunnel
-After=network-online.target
+After=$unit_after
 Wants=network-online.target
+${unit_req}
 
 [Service]
 Type=simple
@@ -1789,6 +2023,22 @@ apply_firewall_rules() {
   if [[ $role == server ]]; then
     open_firewall tcp "${PORTS[@]}"
     [[ $udp == 1 ]] && open_firewall udp "${PORTS[@]}"
+  fi
+  if [[ ${LINK_MODE:-default} == gre ]]; then
+    local iface=${GRE_IFACE:-ww-gre0}
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+      ufw allow in on "$iface" >/dev/null 2>&1 || true
+      ufw allow out on "$iface" >/dev/null 2>&1 || true
+      info "ufw: allowed GRE virtual interface $iface (carriers isolated inside 10.10.10.0/30)"
+    elif command -v firewall-cmd >/dev/null 2>&1 && [[ $(firewall-cmd --state 2>/dev/null) == running ]]; then
+      firewall-cmd --permanent --add-protocol=gre >/dev/null 2>&1 || true
+      firewall-cmd --permanent --zone=trusted --add-interface="$iface" >/dev/null 2>&1 || true
+      firewall-cmd --reload >/dev/null 2>&1 || true
+      info "firewalld: allowed GRE protocol 47 + trusted interface $iface"
+    fi
+    return 0
+  fi
+  if [[ $role == server ]]; then
     if [[ $mode == reverse ]]; then
       (( ${#TUNNEL_CARRIER_TCP[@]} > 0 )) && open_firewall tcp "${TUNNEL_CARRIER_TCP[@]}"
       (( ${#TUNNEL_CARRIER_UDP[@]} > 0 )) && open_firewall udp "${TUNNEL_CARRIER_UDP[@]}"
@@ -1827,6 +2077,9 @@ optimize_existing() {
     fi
   fi
   tune_sysctl
+  if [[ ${LINK_MODE:-default} == gre ]]; then
+    setup_gre_tunnel "$ROLE" || return
+  fi
   ensure_quic_cert "$ROLE" "$MODE" "$TRANSPORT" || return
   generate_configs "$ROLE" "$MODE" "$UDP" "$BASE" "$PEER" "$TRANSPORT"
   save_state "$ROLE"
@@ -1835,7 +2088,7 @@ optimize_existing() {
   create_service
   sleep 2
   if systemctl is-active --quiet "$SERVICE_NAME"; then
-    ok "Tunnel restarted with optimized settings (protocol: $(transport_label "$TRANSPORT"))."
+    ok "Tunnel restarted with optimized settings (protocol: $(transport_label "$TRANSPORT"), link: ${LINK_MODE:-default})."
   else
     err "Service did not start -> journalctl -u $SERVICE_NAME -n 50"
   fi
@@ -1854,7 +2107,7 @@ switch_protocol() {
   local saved_ports=$PORTS
   parse_ports "$saved_ports" || { err "Saved ports are invalid."; return; }
   local old_tr=${TRANSPORT:-raw}
-  echo -e " Role             : ${GREEN}$ROLE${NC} ($MODE)"
+  echo -e " Role             : ${GREEN}$ROLE${NC} ($MODE | Link: ${LINK_MODE:-default})"
   echo -e " Current protocol : ${CYAN}$(transport_label "$old_tr")${NC}"
   echo -e " Forwarded ports  : $(format_ports_preview "${PORTS[@]}")"
   echo -e " Base port        : $BASE"
@@ -1874,6 +2127,9 @@ switch_protocol() {
     fi
   fi
   tune_sysctl
+  if [[ ${LINK_MODE:-default} == gre ]]; then
+    setup_gre_tunnel "$ROLE" || return
+  fi
   ensure_quic_cert "$ROLE" "$MODE" "$TRANSPORT" || return
   generate_configs "$ROLE" "$MODE" "$UDP" "$BASE" "$PEER" "$TRANSPORT"
   save_state "$ROLE"
@@ -1951,9 +2207,10 @@ bench_rank_results() {
 bench_write_responder_configs() { # bench_dir bench_base sink_port peer_ip protos_space_sep
   local bdir=$1 bbase=$2 sink_p=$3 peer=$4 protos_str=$5
   local orig_ww=$WW_DIR orig_secret=${PROTO_SECRET:-} orig_sni=${REALITY_SNI:-www.microsoft.com}
-  local orig_qsni=${QUIC_SNI:-quic.waterwall.local} orig_sc=${STRIPE_CONNS:-8}
+  local orig_qsni=${QUIC_SNI:-quic.waterwall.local} orig_sc=${STRIPE_CONNS:-6}
   local orig_obfs=${OBFS_KEY:-165} orig_ws=${WS_HOST:-www.cloudflare.com} orig_wsp=${WS_PATH:-/ws}
   local orig_fec_d=${FEC_DATA:-10} orig_fec_p=${FEC_PARITY:-3} orig_gns=${GNS_RATE:-104857600} orig_fisher=${FISHER_TRIES:-3}
+  local orig_link=${LINK_MODE:-default} orig_tla=${TUNNEL_LISTEN_ADDR:-} orig_cmtu=${CORE_MTU:-}
 
   # Preserve real certificate path before switching WW_DIR to $bdir!
   local CERT_FILE="$orig_ww/certs/quic.crt"
@@ -1977,7 +2234,16 @@ bench_write_responder_configs() { # bench_dir bench_base sink_port peer_ip proto
   fi
 
   if ipv6_supported; then LISTEN_ADDR="::"; IPV6=1; else LISTEN_ADDR="0.0.0.0"; IPV6=0; fi
-  local wl; wl=$(whitelist_json "$peer")
+  # Benchmark Responder listens on wildcard so both direct peer IPs and GRE VIPs (10.10.10.1/2) connect cleanly.
+  TUNNEL_LISTEN_ADDR=$LISTEN_ADDR
+  if [[ ${orig_link} != gre ]]; then
+    LINK_MODE=default
+    CORE_MTU=1500
+  else
+    LINK_MODE=gre
+    CORE_MTU=${GRE_MTU:-1420}
+  fi
+  local wl; wl=$(whitelist_json "$peer" "$TUNNEL_LISTEN_ADDR")
   local files=() k=0 tr tp udn target mid_nodes carrier_nodes
 
   for tr in $protos_str; do
@@ -2020,14 +2286,18 @@ EOF
   OBFS_KEY="$orig_obfs"
   WS_HOST="$orig_ws"
   WS_PATH="$orig_wsp"
+  LINK_MODE="$orig_link"
+  TUNNEL_LISTEN_ADDR="$orig_tla"
+  CORE_MTU="$orig_cmtu"
 }
 
 bench_write_initiator_config() { # dir tr peer tp udn local_port
   local bdir=$1 tr=$2 peer=$3 tp=$4 udn=$5 lp=$6
   local orig_ww=$WW_DIR orig_secret=${PROTO_SECRET:-} orig_sni=${REALITY_SNI:-www.microsoft.com}
-  local orig_qsni=${QUIC_SNI:-quic.waterwall.local} orig_sc=${STRIPE_CONNS:-8}
+  local orig_qsni=${QUIC_SNI:-quic.waterwall.local} orig_sc=${STRIPE_CONNS:-6}
   local orig_obfs=${OBFS_KEY:-165} orig_ws=${WS_HOST:-www.cloudflare.com} orig_wsp=${WS_PATH:-/ws}
   local orig_fec_d=${FEC_DATA:-10} orig_fec_p=${FEC_PARITY:-3} orig_gns=${GNS_RATE:-104857600} orig_fisher=${FISHER_TRIES:-3}
+  local orig_link=${LINK_MODE:-default} orig_cmtu=${CORE_MTU:-}
 
   PROTO_SECRET="BenchSecret2026"
   REALITY_SNI="www.microsoft.com"
@@ -2046,6 +2316,13 @@ bench_write_initiator_config() { # dir tr peer tp udn local_port
     cp -r "$orig_ww/libs/." "$bdir/libs/" 2>/dev/null || true
   fi
   if ipv6_supported; then IPV6=1; else IPV6=0; fi
+  if [[ $peer == 10.10.10.* || $orig_link == gre ]]; then
+    LINK_MODE=gre
+    CORE_MTU=${GRE_MTU:-1420}
+  else
+    LINK_MODE=default
+    CORE_MTU=1500
+  fi
 
   local mid_nodes="" entry="peer_tx" bench_spares=4
   if transport_uses_preconnect_client "$tr"; then
@@ -2085,6 +2362,8 @@ EOF
   OBFS_KEY="$orig_obfs"
   WS_HOST="$orig_ws"
   WS_PATH="$orig_wsp"
+  LINK_MODE="$orig_link"
+  CORE_MTU="$orig_cmtu"
 }
 
 bench_ensure_python3() {
@@ -2589,16 +2868,23 @@ benchmark_protocols() {
 
   # Preserve any active saved state variables so benchmark cancels don't clobber globals
   local orig_ROLE=${ROLE:-} orig_MODE=${MODE:-} orig_TR=${TRANSPORT:-tcp} orig_PEER=${PEER:-}
+  local orig_LINK=${LINK_MODE:-default} orig_GRE_LOCAL=${GRE_LOCAL_IP:-}
   local mode_def=1 side_def=1 peer_def="" was_active=0
   if [[ -f $STATE_FILE ]]; then
     load_state
+    orig_LINK=${LINK_MODE:-default}
+    orig_GRE_LOCAL=${GRE_LOCAL_IP:-}
     [[ ${MODE:-reverse} == direct ]] && mode_def=2
     if [[ ${MODE:-reverse} == reverse ]]; then
       [[ ${ROLE:-server} == server ]] && side_def=1 || side_def=2
     else
       [[ ${ROLE:-server} == client ]] && side_def=1 || side_def=2
     fi
-    peer_def=${PEER:-}
+    if [[ $orig_LINK == gre ]]; then
+      peer_def=$(gre_remote_vip_for_role "$ROLE")
+    else
+      peer_def=${PEER:-}
+    fi
   fi
 
   echo
@@ -2640,7 +2926,7 @@ benchmark_protocols() {
   ask "Benchmark base port (range BASE..BASE+310)" "${BENCH_BASE:-34000}"
   if ! valid_port "$REPLY" || (( 10#$REPLY > 65000 )); then
     err "Invalid benchmark base port (must be 1..65000)."
-    ROLE=$orig_ROLE; MODE=$orig_MODE; TRANSPORT=$orig_TR; PEER=$orig_PEER
+    ROLE=$orig_ROLE; MODE=$orig_MODE; TRANSPORT=$orig_TR; PEER=$orig_PEER; LINK_MODE=$orig_LINK; GRE_LOCAL_IP=$orig_GRE_LOCAL
     return 1
   fi
   local bbase=$((10#$REPLY))
@@ -2708,7 +2994,7 @@ benchmark_protocols() {
     if (( ${#avail_protos[@]} == 0 )); then
       err "No protocols could start on Responder. Check $WW_DIR/Waterwall --version or run Option 8 (Update Core)."
       cleanup_bench
-      ROLE=$orig_ROLE; MODE=$orig_MODE; TRANSPORT=$orig_TR; PEER=$orig_PEER
+      ROLE=$orig_ROLE; MODE=$orig_MODE; TRANSPORT=$orig_TR; PEER=$orig_PEER; LINK_MODE=$orig_LINK; GRE_LOCAL_IP=$orig_GRE_LOCAL
       return 1
     fi
 
@@ -2744,11 +3030,12 @@ benchmark_protocols() {
       tail -n 15 "$bdir/log/startup.log" "$bdir/log/core.log" "$bdir/log/network.log" 2>/dev/null || true
     fi
     cleanup_bench
-    ROLE=$orig_ROLE; MODE=$orig_MODE; TRANSPORT=$orig_TR; PEER=$orig_PEER
+    ROLE=$orig_ROLE; MODE=$orig_MODE; TRANSPORT=$orig_TR; PEER=$orig_PEER; LINK_MODE=$orig_LINK; GRE_LOCAL_IP=$orig_GRE_LOCAL
     return
   fi
 
   # --- Runner Side ---
+  [[ $orig_LINK == gre ]] && info "GRE active: enter ${peer_def} to test over GRE or public IP for direct test."
   while true; do
     ask "Responder server IP" "$peer_def"
     REPLY=${REPLY#[}; REPLY=${REPLY%]}
@@ -2767,7 +3054,7 @@ benchmark_protocols() {
   if [[ ! $local_p =~ ^[1-9][0-9]*$ ]]; then
     err "Could not allocate local benchmark port."
     cleanup_bench
-    ROLE=$orig_ROLE; MODE=$orig_MODE; TRANSPORT=$orig_TR; PEER=$orig_PEER
+    ROLE=$orig_ROLE; MODE=$orig_MODE; TRANSPORT=$orig_TR; PEER=$orig_PEER; LINK_MODE=$orig_LINK; GRE_LOCAL_IP=$orig_GRE_LOCAL
     return 1
   fi
   local k=0 raw_rows=() res status ping_ms down_mbps up_mbps note sc_val err_log="$WW_DIR/last_bench_errors.log" has_fail=0
@@ -2886,7 +3173,7 @@ benchmark_protocols() {
       local saved_ports=$PORTS
       if ! parse_ports "$saved_ports"; then
         err "Saved ports invalid."
-        ROLE=$orig_ROLE; MODE=$orig_MODE; TRANSPORT=$orig_TR; PEER=$orig_PEER
+        ROLE=$orig_ROLE; MODE=$orig_MODE; TRANSPORT=$orig_TR; PEER=$orig_PEER; LINK_MODE=$orig_LINK; GRE_LOCAL_IP=$orig_GRE_LOCAL
         return
       fi
       TRANSPORT=$winner
@@ -2894,6 +3181,7 @@ benchmark_protocols() {
         PROTO_SECRET=$(gen_random_secret)
       fi
       configure_transport_params "$ROLE" "$MODE" "$TRANSPORT"
+      [[ ${LINK_MODE:-default} == gre ]] && setup_gre_tunnel "$ROLE"
       ensure_quic_cert "$ROLE" "$MODE" "$TRANSPORT" || return
       generate_configs "$ROLE" "$MODE" "$UDP" "$BASE" "$PEER" "$TRANSPORT"
       save_state "$ROLE"
@@ -2905,7 +3193,7 @@ benchmark_protocols() {
     info "When installing with Options 1 & 2, select protocol #$(transport_index "$winner") ($winner)."
   fi
   if (( ! switched )); then
-    ROLE=$orig_ROLE; MODE=$orig_MODE; TRANSPORT=$orig_TR; PEER=$orig_PEER
+    ROLE=$orig_ROLE; MODE=$orig_MODE; TRANSPORT=$orig_TR; PEER=$orig_PEER; LINK_MODE=$orig_LINK; GRE_LOCAL_IP=$orig_GRE_LOCAL
   fi
 }
 
@@ -2922,6 +3210,22 @@ choose_mode() {
     2) MODE=direct ;;
     *) MODE=reverse ;;
   esac
+}
+
+choose_link_mode() { # [default_choice]
+  local def=${1:-1}
+  echo
+  echo -e "${BOLD}Tunnel connection layer ($MODE mode):${NC}"
+  echo "  1) Default         (Direct Server IP <-> Server IP)"
+  echo "  2) WaterWall + GRE (Virtual IPs ${GRE_SERVER_IP:-10.10.10.1} <-> ${GRE_CLIENT_IP:-10.10.10.2} over GRE)"
+  local c; read -rp "Select [$def]: " c
+  case "${c:-$def}" in
+    2|gre|GRE) LINK_MODE=gre ;;
+    *)         LINK_MODE=default ;;
+  esac
+  if [[ $LINK_MODE == gre ]]; then
+    info "WaterWall + GRE: Iran=${GRE_SERVER_IP:-10.10.10.1}/30 <-> Kharej=${GRE_CLIENT_IP:-10.10.10.2}/30 (MTU ${GRE_MTU:-1420})"
+  fi
 }
 
 choose_transport() { # [default_choice]
@@ -3193,6 +3497,38 @@ read_ip() { # prompt allow_empty
   PEER=$REPLY
 }
 
+read_gre_endpoints() { # role
+  local role=$1 other_label det_local
+  other_label=$( [[ $role == server ]] && echo "Kharej" || echo "Iran" )
+  while true; do
+    read_ip "$other_label server public/underlay IP (for GRE tunnel)" 0
+    if [[ $PEER == 10.10.10.* ]]; then
+      err "Enter the real server IP here, NOT virtual IP $PEER."
+      continue
+    fi
+    break
+  done
+  det_local=$(detect_gre_local_ip "$PEER")
+  while true; do
+    ask "THIS server's local underlay IP for GRE (use NIC IP if behind NAT)" "$det_local"
+    REPLY=${REPLY#[}; REPLY=${REPLY%]}
+    if ! valid_ip "$REPLY"; then
+      err "Invalid IP address."
+      continue
+    fi
+    if [[ $REPLY == "$PEER" ]]; then
+      err "Local GRE IP cannot equal peer IP."
+      continue
+    fi
+    if [[ ( $PEER == *:* && $REPLY != *:* ) || ( $PEER != *:* && $REPLY == *:* ) ]]; then
+      err "Local IP and Peer IP must both be IPv4 or both be IPv6."
+      continue
+    fi
+    GRE_LOCAL_IP=$REPLY
+    break
+  done
+}
+
 save_state() {
   local role=$1
   local now ports_csv
@@ -3201,6 +3537,12 @@ save_state() {
   {
     printf 'ROLE=%q\n' "$role"
     printf 'MODE=%q\n' "$MODE"
+    printf 'LINK_MODE=%q\n' "${LINK_MODE:-default}"
+    printf 'GRE_IFACE=%q\n' "${GRE_IFACE:-ww-gre0}"
+    printf 'GRE_LOCAL_IP=%q\n' "${GRE_LOCAL_IP:-}"
+    printf 'GRE_SERVER_IP=%q\n' "${GRE_SERVER_IP:-10.10.10.1}"
+    printf 'GRE_CLIENT_IP=%q\n' "${GRE_CLIENT_IP:-10.10.10.2}"
+    printf 'GRE_MTU=%q\n' "${GRE_MTU:-1420}"
     printf 'TRANSPORT=%q\n' "${TRANSPORT:-tcp}"
     printf 'UDP=%q\n' "$UDP"
     printf 'BASE=%q\n' "$BASE"
@@ -3226,9 +3568,15 @@ save_state() {
 }
 
 load_state() {
-  unset ROLE MODE TRANSPORT UDP BASE PEER PORTS IPV6 MIN_UNUSED MUX_CONNS WORKERS STRIPE_CONNS FISHER_TRIES FEC_DATA FEC_PARITY GNS_RATE PROTO_SECRET REALITY_SNI REALITY_PORT QUIC_SNI OBFS_KEY WS_HOST WS_PATH INSTALLED LEGACY_MUX_MIGRATED
+  unset ROLE MODE LINK_MODE GRE_IFACE GRE_LOCAL_IP GRE_SERVER_IP GRE_CLIENT_IP GRE_MTU TRANSPORT UDP BASE PEER PORTS IPV6 MIN_UNUSED MUX_CONNS WORKERS STRIPE_CONNS FISHER_TRIES FEC_DATA FEC_PARITY GNS_RATE PROTO_SECRET REALITY_SNI REALITY_PORT QUIC_SNI OBFS_KEY WS_HOST WS_PATH INSTALLED LEGACY_MUX_MIGRATED
   # shellcheck disable=SC1090
   source "$STATE_FILE"
+  LINK_MODE="${LINK_MODE:-default}"
+  GRE_IFACE="${GRE_IFACE:-ww-gre0}"
+  GRE_LOCAL_IP="${GRE_LOCAL_IP:-}"
+  GRE_SERVER_IP="${GRE_SERVER_IP:-10.10.10.1}"
+  GRE_CLIENT_IP="${GRE_CLIENT_IP:-10.10.10.2}"
+  GRE_MTU="${GRE_MTU:-1420}"
   MIN_UNUSED="${MIN_UNUSED:-16}"
   WORKERS="${WORKERS:-0}"
   STRIPE_CONNS="${STRIPE_CONNS:-6}"
@@ -3299,15 +3647,20 @@ install_server() {
   clear; echo -e "${BOLD}=== Install SERVER (Iran) ===${NC}"
   confirm_overwrite_if_installed || return
   choose_mode
+  choose_link_mode
   choose_transport
   configure_transport_params server "$MODE" "$TRANSPORT"
   read_ports
   UDP=0; ask_yn "Forward UDP on these ports too?" y && UDP=1
   read_base_port 20000
 
-  if [[ $MODE == reverse ]]; then
+  if [[ $LINK_MODE == gre ]]; then
+    read_gre_endpoints server
+  elif [[ $MODE == reverse ]]; then
+    GRE_LOCAL_IP=""
     read_ip "Kharej server IP (for whitelist, empty = allow all)" 1
   else
+    GRE_LOCAL_IP=""
     read_ip "Kharej server IP" 0
   fi
 
@@ -3330,6 +3683,9 @@ install_server() {
   install_common_core || return
   ensure_quic_cert server "$MODE" "$TRANSPORT" || return
   tune_sysctl
+  if [[ $LINK_MODE == gre ]]; then
+    setup_gre_tunnel server || return
+  fi
   systemctl stop "$SERVICE_NAME" 2>/dev/null || true
   generate_configs server "$MODE" "$UDP" "$BASE" "$PEER" "$TRANSPORT"
   save_state server
@@ -3343,17 +3699,22 @@ install_client() {
   clear; echo -e "${BOLD}=== Install CLIENT (Kharej) ===${NC}"
   confirm_overwrite_if_installed || return
   choose_mode
+  choose_link_mode
   choose_transport
   configure_transport_params client "$MODE" "$TRANSPORT"
   echo
-  warn "Use EXACTLY the same mode, protocol, secret/SNI/XOR/FEC (if any), ports (same order if Raw), UDP option and base port as the Iran server."
+  warn "Use EXACTLY the same mode, link layer (Default vs GRE), protocol, secret/SNI/XOR/FEC (if any), ports, UDP option and base port as Iran."
   read_ports
   UDP=0; ask_yn "Forward UDP on these ports too?" y && UDP=1
   read_base_port 20000
 
-  if [[ $MODE == reverse ]]; then
+  if [[ $LINK_MODE == gre ]]; then
+    read_gre_endpoints client
+  elif [[ $MODE == reverse ]]; then
+    GRE_LOCAL_IP=""
     read_ip "Iran server IP" 0
   else
+    GRE_LOCAL_IP=""
     read_ip "Iran server IP (for whitelist, empty = allow all)" 1
   fi
 
@@ -3372,6 +3733,9 @@ install_client() {
   install_common_core || return
   ensure_quic_cert client "$MODE" "$TRANSPORT" || return
   tune_sysctl
+  if [[ $LINK_MODE == gre ]]; then
+    setup_gre_tunnel client || return
+  fi
   systemctl stop "$SERVICE_NAME" 2>/dev/null || true
   generate_configs client "$MODE" "$UDP" "$BASE" "$PEER" "$TRANSPORT"
   save_state client
@@ -3389,6 +3753,13 @@ print_summary() {
   echo -e "${BOLD}================ Summary ================${NC}"
   echo -e " Role         : ${GREEN}$role$( [[ $role == server ]] && echo ' (Iran)' || echo ' (Kharej)')${NC}"
   echo -e " Mode         : $MODE"
+  if [[ ${LINK_MODE:-default} == gre ]]; then
+    echo -e " Link Layer   : ${CYAN}WaterWall + GRE${NC} (${GRE_IFACE:-ww-gre0}, MTU ${GRE_MTU:-1420})"
+    echo -e " GRE Tunnel   : $(gre_vip_for_role "$role") (local) <-> $(gre_remote_vip_for_role "$role") (peer)"
+    echo -e " GRE Underlay : ${GRE_LOCAL_IP:-auto} <-> ${PEER:-}"
+  else
+    echo -e " Link Layer   : Default (Direct IP <-> IP)"
+  fi
   echo -e " Protocol     : $(transport_label "$TRANSPORT")"
   echo -e " Ports        : $(format_ports_preview "${PORTS[@]}")"
   echo -e " UDP          : $( [[ $UDP == 1 ]] && echo enabled || echo disabled)"
@@ -3418,6 +3789,14 @@ print_summary() {
     echo -e " Service      : ${RED}not running${NC}  -> journalctl -u $SERVICE_NAME -n 50"
   fi
   echo -e "${BOLD}=========================================${NC}"
+  if [[ ${LINK_MODE:-default} == gre ]]; then
+    local rvip; rvip=$(gre_remote_vip_for_role "$role")
+    if ping -c 1 -W 1 -I "${GRE_IFACE:-ww-gre0}" "$rvip" >/dev/null 2>&1; then
+      ok "GRE link verified: $(gre_vip_for_role "$role") <-> $rvip is reachable!"
+    else
+      info "GRE peer $rvip not answering yet (normal if the other server is not set up yet)."
+    fi
+  fi
   if [[ $role == server ]]; then
     info "Now run this script on the Kharej server and choose 'Install Client' with the same values."
     info "Users connect to this Iran server IP on ports: $(format_ports_preview "${PORTS[@]}")"
@@ -3439,6 +3818,13 @@ show_status() {
   local tr=${TRANSPORT:-raw}
   echo " Role      : $ROLE"
   echo " Mode      : $MODE"
+  if [[ ${LINK_MODE:-default} == gre ]]; then
+    echo " Link      : WaterWall + GRE (${GRE_IFACE:-ww-gre0}, MTU ${GRE_MTU:-1420})"
+    echo " GRE VIPs  : $(gre_vip_for_role "$ROLE") (local) <-> $(gre_remote_vip_for_role "$ROLE") (peer)"
+    echo " Underlay  : ${GRE_LOCAL_IP:-auto} <-> ${PEER:-}"
+  else
+    echo " Link      : Default (Direct IP <-> IP)"
+  fi
   echo " Protocol  : $(transport_label "$tr")$( [[ -n ${LEGACY_MUX_MIGRATED:-} ]] && echo " [migrated from $LEGACY_MUX_MIGRATED]" )"
   echo " Ports     : $PORTS"
   echo " UDP       : $( [[ $UDP == 1 ]] && echo enabled || echo disabled)"
@@ -3465,6 +3851,13 @@ show_status() {
     echo -e " Service   : ${GREEN}● running${NC} (since $(systemctl show -p ActiveEnterTimestamp --value "$SERVICE_NAME"))"
   else
     echo -e " Service   : ${RED}● stopped${NC}"
+  fi
+  if [[ ${LINK_MODE:-default} == gre ]]; then
+    if systemctl is-active --quiet "$GRE_SERVICE_NAME" 2>/dev/null; then
+      echo -e " GRE Link  : ${GREEN}● active${NC} ($(ip -brief addr show "${GRE_IFACE:-ww-gre0}" 2>/dev/null | xargs || echo "${GRE_IFACE:-ww-gre0}"))"
+    else
+      echo -e " GRE Link  : ${RED}● down${NC} -> journalctl -u $GRE_SERVICE_NAME -n 20"
+    fi
   fi
   echo
   echo -e "${BOLD}Listening sockets (Waterwall):${NC}"
@@ -3500,7 +3893,7 @@ show_status() {
 # ---------------------------------------------------------------------
 uninstall_tunnel() {
   clear; echo -e "${BOLD}=== Remove & Uninstall Tunnel ===${NC}"
-  if [[ ! -d $WW_DIR && ! -f $SERVICE_FILE ]]; then
+  if [[ ! -d $WW_DIR && ! -f $SERVICE_FILE && ! -f $GRE_SERVICE_FILE ]]; then
     warn "Nothing to remove."
     return
   fi
@@ -3508,6 +3901,7 @@ uninstall_tunnel() {
   systemctl stop "$SERVICE_NAME" 2>/dev/null || true
   systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
   rm -f "$SERVICE_FILE"
+  remove_gre_tunnel
   systemctl daemon-reload
   rm -rf "$WW_DIR"
   rm -f /etc/sysctl.d/99-waterwall.conf /etc/modules-load.d/waterwall-bbr.conf
@@ -3696,6 +4090,7 @@ edit_ports() {
 
   ensure_quic_cert "$ROLE" "$MODE" "$old_tr" || return
   tune_sysctl
+  [[ ${LINK_MODE:-default} == gre ]] && { setup_gre_tunnel "$ROLE" || return; }
   generate_configs "$ROLE" "$MODE" "$UDP" "$BASE" "$PEER" "$old_tr"
   save_state "$ROLE"
   apply_firewall_rules "$ROLE" "$MODE" "$UDP"
@@ -3725,7 +4120,7 @@ main_menu() {
       if systemctl is-active --quiet "$SERVICE_NAME"; then st="${GREEN}running${NC}"; else st="${YELLOW}stopped${NC}"; fi
     fi
     echo -e "${CYAN}╔══════════════════════════════════════════════════╗${NC}"
-    echo -e "${CYAN}║${NC}${BOLD}        WaterWall Tunnel Manager (Pro)            ${NC}${CYAN}║${NC}"
+    echo -e "${CYAN}║${NC}${BOLD}   WaterWall Tunnel Manager (Pro | Zero-Mux | GRE)${NC}${CYAN}║${NC}"
     echo -e "${CYAN}╚══════════════════════════════════════════════════╝${NC}"
     echo -e "  Tunnel: $st"
     echo
