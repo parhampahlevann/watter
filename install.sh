@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Linux/systemd. Run from a saved file, not a pipe.
-# bash waterwall.sh test     (offline checks without root)
-# sudo bash waterwall.sh    (interactive installer)
+# bash waterwall-final.sh test     (offline checks without root)
+# sudo bash waterwall-final.sh    (interactive installer)
 # Health uses base TCP between hosts and loopback port 19099 on each host.
 # HTTP/WS and Mux do not encrypt payloads. Protect application traffic.
 set -eu
@@ -232,13 +232,22 @@ def watch(c):
         sock=socket.socket();sock.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
         sock.bind((LO,c['probe']));sock.listen(8)
         thread=threading.Thread(target=echo_server,args=(sock,),daemon=True);thread.start()
-    policy=Recovery();last=None
+    policy=Recovery();last=None;seen_probe=False
     while True:
         time.sleep(5)
         if c['role']=='foreign':require(thread.is_alive(),'Health responder failed')
         if not active(WW):continue # systemd handles crashes and honors intentional stops
         problem=missing(c)
-        if not problem and c['role']=='iran' and not probe(c['probe']):problem=['probe timeout']
+        if not problem and c['role']=='iran':
+            if probe(c['probe']):seen_probe=True
+            elif not seen_probe:
+                # A peer not yet installed or a closed health port must not
+                # cause a restart loop during commissioning.
+                if last!='waiting':print('Waiting for first health reply. Check peer and TCP',c['base'])
+                last='waiting'
+                policy.step(False,time.monotonic())
+                continue
+            else:problem=['probe timeout']
         if not problem:
             absent=absent_links(c)
             if absent and len(absent)<len(c['links']):
@@ -282,15 +291,32 @@ def configure(role,old):
         ask('Spare links per pool',4) if mode=='reverse' or tr=='preconnect' else 4,bind)
 def readstate():return json.loads((LIVE/'state.json').read_text())
 def write(p,b):
-    f=p.with_name('.'+p.name+'.ww-new')
-    with f.open('xb') as s:s.write(b)
-    f.chmod(0o644);os.replace(f,p)
+    with tempfile.NamedTemporaryFile(dir=p.parent,delete=False) as tmp:
+        f=P(tmp.name)
+        try:
+            tmp.write(b);tmp.flush();os.fsync(tmp.fileno())
+            f.chmod(0o644);os.replace(f,p)
+        finally:f.unlink(missing_ok=True)
 def switch(target):
     tmp=HOME/'next'
     tmp.unlink(missing_ok=True)
     if target:
         tmp.symlink_to(target);os.replace(tmp,LIVE)
     else:LIVE.unlink(missing_ok=True)
+def check_binds(c):
+    # Check every local endpoint after the old units have released their ports.
+    endpoints=list(c['sockets'])
+    if c['role']=='foreign':endpoints.append(['tcp',c['probe'],LO,False])
+    for proto,p,addr,_ in endpoints:
+        family=socket.AF_INET6 if ':' in addr else socket.AF_INET
+        kind=socket.SOCK_STREAM if proto=='tcp' else socket.SOCK_DGRAM
+        try:
+            with socket.socket(family,kind) as sock:
+                if proto=='tcp':sock.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+                sock.bind((addr,p))
+                if proto=='tcp':sock.listen(1)
+        except OSError as e:
+            raise ValueError(f'Cannot bind {proto} {addr} port {p}: {e}') from e
 def install(c,reuse=False):
     files=build(c);show(c)
     if c['role']=='foreign':
@@ -307,6 +333,8 @@ def install(c,reuse=False):
         path=UNITS/u
         require(not path.is_symlink(),'Unit is a symlink, inspect '+u)
         before[u]=(path.read_bytes() if path.exists() else None,active(u),ctl('is-enabled','--quiet',u,check=False))
+        if previous and before[u][0]:
+            require(str(LIVE).encode() in before[u][0],'Unexpected unit '+u)
         if before[u][0] and not previous:
             require(u==WW and (ROOT/'tunnel.env').is_file() and b'/etc/waterwall/Waterwall' in before[u][0],'Unmanaged unit '+u)
     stage=P(tempfile.mkdtemp(dir=HOME,prefix='release-'))
@@ -330,6 +358,7 @@ def install(c,reuse=False):
         try:
             for u in reversed(units):
                 if before[u][1] or before[u][0]:ctl('stop',u)
+            check_binds(c)
             switch(stage)
             for u in units:write(UNITS/u,unit(u==WD).encode())
             ctl('daemon-reload');ctl('enable',*units)
@@ -392,6 +421,11 @@ def tests():
         try:settings('iran','reverse',raw,20000,'192.0.2.1','y','tcp',19099,1,4,LO)
         except ValueError:continue
         raise AssertionError(raw)
+    with socket.socket() as held:
+        held.bind((LO,0));held.listen(1)
+        try:check_binds(dict(role='iran',sockets=[['tcp',held.getsockname()[1],LO,False]]))
+        except ValueError:pass
+        else:raise AssertionError('Busy port was accepted')
     r=Recovery()
     assert [t for t in range(0,110,5) if r.step(True,t)]==[10,40,100]
     for i in range(6):r.step(False,110+i)
@@ -401,7 +435,7 @@ def main():
     arg=sys.argv[2] if len(sys.argv)>2 else ''
     require(sys.version_info>=(3,8),'Python 3.8+ required')
     if arg=='test':tests();return
-    require(os.geteuid()==0,'Use sudo bash waterwall.sh')
+    require(os.geteuid()==0,'Use sudo bash waterwall-final.sh')
     if arg=='watch':watch(readstate());return
     require(P('/run/systemd/system').is_dir() and shutil.which('ss'),'Requires Linux systemd and iproute2 (ss)')
     os.umask(0o022)
@@ -427,7 +461,9 @@ def main():
                     old=legacy();require(old.get('ROLE') in ('server','client'),'No legacy state')
                     install(configure('iran' if old['ROLE']=='server' else 'foreign',old))
             elif op=='4':remove();return
-            elif op=='7':sp.run(['journalctl','-fu',WW,'-u',WD])
+            elif op=='7':
+                try:sp.run(['journalctl','-fu',WW,'-u',WD])
+                except KeyboardInterrupt:pass
             elif op in ('3','6','8'):
                 require(LIVE.is_symlink(),'Migrate legacy installation with option 5 first')
                 if op=='3':status()
