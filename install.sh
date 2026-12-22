@@ -2,13 +2,25 @@
 # Linux/systemd. Run with Bash. Interactive installation requires a terminal.
 # bash install.sh test     (offline checks without root)
 # sudo bash install.sh    (interactive installer)
-# Health uses base TCP between hosts and loopback port 19099 on each host.
+# Options are environment variables, so the original prompts stay unchanged.
+# WW_TRANSPORT=tcp|mux|ws|http1|http2|preconnect (Direct only for preconnect).
+# WORKERS=1 MIN_UNUSED=4 WW_LISTEN_ADDR=:: WW_HEALTH_PORT=19099
+# Both hosts use the same transport, port order, mode, UDP setting and base.
+# Health uses base TCP between hosts and a free loopback port on each host.
+# Option 5 reuses the saved parameters and accepts environment overrides.
 # HTTP/WS and Mux do not encrypt payloads. Protect application traffic.
 set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-command -v python3 >/dev/null || { echo "Install Python 3.8+ first"; exit 1; }
+if [[ ! -x /usr/bin/python3 && $EUID -eq 0 && $# -eq 0 ]]; then
+  if command -v apt-get >/dev/null; then
+    apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3
+  elif command -v dnf >/dev/null; then dnf install -y python3
+  elif command -v yum >/dev/null; then yum install -y python3
+  fi
+fi
+[[ -x /usr/bin/python3 ]] || { echo "Install Python 3.8+ first"; exit 1; }
 # Keep program bytes separate from menu input, including bash -s and /dev/fd paths.
-exec python3 -I -u -c '
+exec /usr/bin/python3 -I -u -c '
 import sys, os
 PROGRAM=sys.stdin.buffer.read()
 if not PROGRAM.rstrip().endswith(b"# END OF WATERWALL MANAGER"):
@@ -35,7 +47,7 @@ LIVE=HOME/'current'
 UNITS=P('/etc/systemd/system')
 WW='waterwall.service'
 WD='waterwall-watch.service'
-VER='v1.6.4'
+VER='unknown'
 LO='127.0.0.1'
 def require(ok,msg):
     if not ok: raise ValueError(msg)
@@ -44,7 +56,7 @@ def run(*a,check=True):
 def ctl(*a,check=True): return run('systemctl',*a,check=check).returncode==0
 def active(unit): return ctl('is-active','--quiet',unit,check=False)
 def ask(label,default=''):
-    return input(label+(' ['+str(default)+']' if default!='' else '')+' > ').strip() or str(default)
+    return input(label+(' ['+str(default)+']' if default!='' else '')+': ').strip() or str(default)
 def number(v,hi=65535):
     require(re.fullmatch('[0-9]{1,5}',str(v)) and 1<=int(v)<=hi,'Invalid number '+str(v))
     return int(v)
@@ -56,7 +68,9 @@ def settings(role,mode,raw,base,peer,udp,transport,probe,workers,spare,bind):
     require(role in ('iran','foreign') and mode in ('reverse','direct'),'Invalid role/mode')
     require(transport in ('tcp','mux','http1','http2','ws','preconnect') and udp in ('y','n'),'Invalid transport/UDP')
     require(mode=='direct' or transport in ('tcp','mux','http1','http2','ws'),'PreConnect requires Direct here')
-    ip=ipaddress.ip_address(peer)
+    optional=(role=='iran')==(mode=='reverse')
+    require(peer or optional,'Missing peer IP')
+    ip=ipaddress.ip_address(peer or '127.0.0.1')
     require(not ip.is_unspecified and not ip.is_multicast and '%' not in peer,'Use a unicast peer IP')
     bind=str(ipaddress.ip_address(bind))
     a=ports(raw)
@@ -66,21 +80,21 @@ def settings(role,mode,raw,base,peer,udp,transport,probe,workers,spare,bind):
     ts=set(range(base,base+len(a)+1))
     if extra: ts.update(range(base+501,base+501+len(a)))
     require(not ts.intersection(a+[probe]) and probe not in a,'Forward, tunnel and health ports must be separate')
-    return dict(role=role,mode=mode,ports=a,base=base,peer=str(ip),udp=udp=='y',transport=transport,
+    return dict(role=role,mode=mode,ports=a,base=base,peer=str(ip) if peer else "",udp=udp=='y',transport=transport,
         probe=probe,workers=number(workers,32),spare=number(spare,64),bind=bind,extra=extra,version=VER)
 def build(c):
     iran=c['role']=='iran'
     rev=c['mode']=='reverse'
     listen=iran==rev
     tr=c['transport']
-    acl=[str(ipaddress.ip_network(c['peer'],strict=False))]
-    family=ipaddress.ip_address(c['peer']).version
+    acl=[str(ipaddress.ip_network(c['peer'],strict=False))] if c['peer'] else []
+    family=ipaddress.ip_address(c['peer'] or c['bind']).version
     files={}; sockets=[]; links=[]
     def endpoint(proto,addr,p,incoming,restricted=False):
         if incoming: sockets.append([proto.lower(),p,addr,restricted])
         s=dict(address=addr,port=p)
         if proto=='Tcp': s['nodelay']=True
-        if restricted:s['whitelist']=acl
+        if restricted and acl:s['whitelist']=acl
         return (proto+('Listener' if incoming else 'Connector'),s)
     for i,p in enumerate([c['probe']]+c['ports']):
       for udp in ([False,True] if i and c['udp'] else [False]):
@@ -119,7 +133,7 @@ def build(c):
             else:
                 chain('a',[left]+([('UdpOverTcpServer',{})] if udp else [])+[app])
                 chain('b',[right,('ReverseClient',{'minimum-unused':c['spare']})]+enc+[wire])
-        name=proto.lower()+'_'+str(p)
+        name='config_'+proto.lower()+'_'+str(p)
         files[name+'.json']={'name':name,'config-version':1,'nodes':nodes}
     c.update(sockets=sockets,links=links)
     files['core.json']={'configs':list(files),'misc':{'workers':c['workers'],'ram-profile':'client',
@@ -128,26 +142,57 @@ def build(c):
         for k in ('core','network','dns','internal')}}}
     return files
 
+def dependency(cmd,deb,rpm):
+    if shutil.which(cmd):return
+    if shutil.which('apt-get'):
+        sp.run(['apt-get','update'],check=True)
+        sp.run(['apt-get','install','-y',deb],env=dict(os.environ,DEBIAN_FRONTEND='noninteractive'),check=True)
+    else:
+        tool=shutil.which('dnf') or shutil.which('yum')
+        require(tool,'Install '+rpm+' manually')
+        sp.run([tool,'install','-y',rpm],check=True)
+    require(shutil.which(cmd),'Missing '+cmd)
+def yn(label,default=False):
+    answer=input(label+(' [Y/n]: ' if default else ' [y/N]: ')).strip().lower()
+    return answer.startswith('y') if answer else default
 def core(dest):
-    arch=platform.machine()
-    if arch in ('x86_64','amd64') and 'avx2' in P('/proc/cpuinfo').read_text().split():
-        name='Waterwall-linux-clang-x64.zip'
-        digest='5a75f4c002b98b72e75f0c6ca15d8c1847799b3d8633d30b8e97fb5580a369fd'
-    elif arch in ('aarch64','arm64'):
-        name='Waterwall-linux-gcc-arm64-old-cpu.zip'
-        digest='020e18d963e1175943b43557b2ced18c8083b73f692987841807db7ce04fd3dd'
-    else:
-        name=digest=''
-    path=ask('Offline ZIP path (Enter for GitHub '+VER+' '+name+')')
-    if not name:
-        require(path,'Provide compatible offline ZIP for this CPU')
-        digest=ask('Trusted SHA256 of compatible '+VER+' ZIP').lower()
     archive=dest/'core.zip'
-    if path: shutil.copyfile(path,archive)
+    offline=yn('Do you already have the WaterWall zip file on this server (offline install)?')
+    digest=os.getenv('WW_SHA256','').lower()
+    tag='manual'
+    if offline:
+        path=ask('Full path of the zip file')
+        require(P(path).is_file(),'File not found: '+path)
+        shutil.copyfile(path,archive)
+        if not digest:print('Using local ZIP. Only use trusted files. WW_SHA256 enables verification.')
     else:
-        sp.run(['curl','-fL','--proto','=https','--proto-redir','=https','--retry','2','--max-time','120',
-          '-o',str(archive),'https://github.com/radkesvat/WaterWall/releases/download/'+VER+'/'+name],check=True)
-    require(hashlib.sha256(archive.read_bytes()).hexdigest()==digest,'ZIP checksum mismatch')
+        dependency('curl','curl','curl')
+        arch=platform.machine()
+        if arch in ('x86_64','amd64'):
+            names=['Waterwall-linux-gcc-x64-old-cpu.zip','Waterwall-linux-clang-x64-old-cpu.zip']
+            if 'avx2' in P('/proc/cpuinfo').read_text().split():
+                names=['Waterwall-linux-clang-x64.zip','Waterwall-linux-gcc-x64.zip']+names
+        elif arch in ('aarch64','arm64'):
+            names=['Waterwall-linux-gcc-arm64.zip','Waterwall-linux-clang-arm64.zip','Waterwall-linux-gcc-arm64-old-cpu.zip']
+        else:raise ValueError('Unsupported architecture '+arch)
+        curl=['curl','-fsSL','--proto','=https','--proto-redir','=https']
+        try:
+            release=json.loads(sp.check_output(curl+['--max-time','25','https://api.github.com/repos/radkesvat/WaterWall/releases/latest']))
+            tag=release['tag_name']
+            assets={a['name']:a for a in release['assets']}
+            name=next((x for x in names if x in assets),None)
+            require(name,'No compatible asset. Use a compatible offline ZIP.')
+            require(re.fullmatch(r'[A-Za-z0-9._-]+',tag),'Invalid release tag')
+            digest=digest or (assets[name].get('digest') or '').partition(':')[2]
+            url='download/'+tag+'/'+name
+        except (sp.CalledProcessError,KeyError,json.JSONDecodeError):
+            tag='latest';url='latest/download/'+names[0]
+            print('GitHub API unavailable. Using latest download URL.')
+        print('Downloading WaterWall',tag)
+        sp.run(curl+['--retry','3','--max-time','300','-o',str(archive),
+            'https://github.com/radkesvat/WaterWall/releases/'+url],check=True)
+    if digest:require(hashlib.sha256(archive.read_bytes()).hexdigest()==digest,'ZIP checksum mismatch')
+    (dest/'VERSION').write_text(tag)
     with zipfile.ZipFile(archive) as z:
         bins=[n for n in z.namelist() if P(n).name.lower()=='waterwall' and not n.endswith('/')]
         require(len(bins)==1,'Expected one Waterwall executable')
@@ -253,22 +298,15 @@ def watch(c):
         sock=socket.socket();sock.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
         sock.bind((LO,c['probe']));sock.listen(8)
         thread=threading.Thread(target=echo_server,args=(sock,),daemon=True);thread.start()
-    policy=Recovery();last=None;seen_probe=False
+    policy=Recovery();last=None;due=time.monotonic()
     while True:
-        time.sleep(5)
+        due=max(due+5,time.monotonic())
+        time.sleep(max(0,due-time.monotonic()))
         if c['role']=='foreign':require(thread.is_alive(),'Health responder failed')
         if not active(WW):continue # systemd handles crashes and honors intentional stops
         problem=missing(c)
         if not problem and c['role']=='iran':
-            if probe(c['probe']):seen_probe=True
-            elif not seen_probe:
-                # A peer not yet installed or a closed health port must not
-                # cause a restart loop during commissioning.
-                if last!='waiting':print('Waiting for first health reply. Check peer and TCP',c['base'])
-                last='waiting'
-                policy.step(False,time.monotonic())
-                continue
-            else:problem=['probe timeout']
+            if not probe(c['probe']):problem=['probe timeout']
         if not problem:
             absent=absent_links(c)
             if absent and len(absent)<len(c['links']):
@@ -286,30 +324,195 @@ def watch(c):
 
 def show(c):
     print(c['role'],c['mode'],c['transport'],c['version'],'ports',c['ports'],'UDP',c['udp'])
-    print('Peer',c['peer'],'workers',c['workers'],'spares',c['spare'],'health loopback',c['probe'])
+    print('Bind',c['bind'],'Peer',c['peer'] or 'any','workers',c['workers'],'spares',c['spare'],'health loopback',c['probe'])
     for k in ('tcp','udp'):
         for private in (True,False):
             a=[str(p) for proto,p,addr,restricted in c['sockets'] if proto==k and restricted==private and addr!=LO]
-            if a:print(k,'from '+c['peer'] if private else 'public',','.join(a))
+            if a:print(k,'from '+(c['peer'] or 'any') if private else 'public',','.join(a))
     print('Health uses TCP',c['base'],'between hosts. Use identical port order, mode, transport, base and UDP setting.')
     print('No tunnel encryption. Use application TLS for private traffic.')
-    print('Firewall unchanged. Permit the listed inbound ports in host and provider firewalls.')
+    print('Check the provider firewall as well.')
 def legacy():
     path=ROOT/'tunnel.env'
     if not path.exists():return {}
     return dict(x.split('=',1) for x in path.read_text().splitlines() if '=' in x)
-def configure(role,old):
-    mode=ask('Mode reverse/direct',old.get('MODE','reverse'))
-    raw=ask('Ordered ports, comma-separated',old.get('PORTS','443'))
-    udp=ask('Also UDP y/n','y' if old.get('UDP')=='1' else 'n')
-    base=ask('Base (reserved for health, data starts at base+1)',old.get('BASE',20000))
-    peer=ask('Other host IP (required)',old.get('PEER',''))
-    tr=ask('Transport tcp/mux/http1/http2/ws'+('/preconnect' if mode=='direct' else ''),'tcp')
-    if tr=='preconnect':print('Client must send first. Avoid SSH/SMTP.')
-    probeport=ask('Local health port on both hosts',19099)
-    bind=ask('Public bind IPv4 or IPv6','0.0.0.0') if role=='iran' else LO
-    return settings(role,mode,raw,base,peer,udp,tr,probeport,ask('Workers',1),
-        ask('Spare links per pool',4) if mode=='reverse' or tr=='preconnect' else 4,bind)
+def firewall(c):
+    if not shutil.which('ufw'):return
+    env=dict(os.environ,LC_ALL='C')
+    try:
+        if 'Status: active' not in sp.check_output(['ufw','status'],text=True,env=env,timeout=10):return
+        for proto,p,addr,wire in c['sockets']:
+            if ipaddress.ip_address(addr).is_loopback:continue
+            rule=['from',c['peer'],'to','any','port',str(p),'proto',proto] if wire and c['peer'] else [str(p)+'/'+proto]
+            result=sp.run(['ufw','allow']+rule,env=env,stdout=sp.DEVNULL,timeout=20)
+            if result.returncode:print('Check UFW rule',rule)
+        if c['bind']=='::' and P('/etc/default/ufw').exists() and 'IPV6=no' in P('/etc/default/ufw').read_text():
+            print('Warning: UFW IPv6 is disabled')
+    except (OSError,sp.SubprocessError) as e:print('Check firewall manually:',e)
+def clear():
+    if sys.stdout.isatty():print('\033[2J\033[H',end='')
+def auto_bind():
+    try:
+        with socket.socket(socket.AF_INET6,socket.SOCK_STREAM) as s:
+            s.bind(('::',0))
+            if not s.getsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY):return '::'
+    except OSError:pass
+    return '0.0.0.0'
+def configured(role,mode,raw,base,peer,udp,old=None):
+    old=old or {}
+    tr=os.getenv('WW_TRANSPORT',old.get('transport','tcp')).lower()
+    tr={'websocket':'ws','http/1.1':'http1','http/2':'http2'}.get(tr,tr)
+    bind=os.getenv('WW_LISTEN_ADDR',old.get('bind',auto_bind()))
+    spare=os.getenv('MIN_UNUSED',old.get('spare',4))
+    workers=os.getenv('WORKERS',old.get('workers',1))
+    probeport=os.getenv('WW_HEALTH_PORT',old.get('probe'))
+    if probeport is None:
+        a=ports(raw);busy=set(a)|set(range(int(base),int(base)+len(a)+1))
+        if mode=='reverse' and udp=='y':busy.update(range(int(base)+501,int(base)+501+len(a)))
+        for p in range(19099,65536):
+            if p in busy:continue
+            try:
+                with socket.socket() as sock:
+                    sock.bind((LO,p))
+                probeport=p;break
+            except OSError:continue
+    c=settings(role,mode,raw,base,peer,udp,tr,probeport,workers,spare,bind)
+    c['version']=old.get('version','unknown')
+    if tr=='preconnect':print('PreConnect needs client-first application data. Avoid for SSH/SMTP.')
+    if not peer:print('Warning: tunnel ports accept any peer. Restrict access at the provider firewall.')
+    return c
+def existing():
+    return LIVE.is_symlink() or (ROOT/'tunnel.env').is_file()
+def version():
+    if LIVE.is_symlink():return readstate()['version']
+    f=ROOT/'VERSION'
+    return f.read_text().strip() if f.exists() else 'unknown'
+def configure(role):
+    server=role=='iran'
+    clear();print('=== Install SERVER (Iran) ===' if server else '=== Install CLIENT (Kharej) ===')
+    if existing():
+        print('A tunnel is already installed on this server.')
+        if not yn('Overwrite it with a new configuration?'):return
+    print('\nTunnel mode:\n  1) Reverse  (Kharej connects to Iran)  [recommended]\n  2) Direct   (Iran connects to Kharej)')
+    mode='direct' if ask('Select',1)=='2' else 'reverse'
+    if not server:print('Use EXACTLY the same mode, ports (same order), UDP option and base port as the Iran server.')
+    while True:
+        raw=ask('Ports to forward, comma separated (e.g. 443,8080,2053)')
+        try:a=ports(raw);break
+        except ValueError as e:print(e)
+    udp='y' if yn('Forward UDP on these ports too?',True) else 'n'
+    while True:
+        try:
+            base=number(ask('Tunnel base port (port #i uses BASE+i)',20000))
+            used=set(range(base,base+len(a)+1))
+            if mode=='reverse' and udp=='y':used.update(range(base+501,base+501+len(a)))
+            require(max(used)<=65535 and not used.intersection(a),'Tunnel port overflow or collision')
+            break
+        except ValueError as e:print(e)
+    optional=server==(mode=='reverse')
+    while True:
+        peer=ask(('Kharej' if server else 'Iran')+' server IP'+(' (for whitelist, empty = allow all)' if optional else ''))
+        if not peer and optional:break
+        try:
+            ip=ipaddress.ip_address(peer)
+            if not ip.is_unspecified and not ip.is_multicast and '%' not in peer:break
+        except ValueError:pass
+        print('Invalid IP address.')
+    c=configured(role,mode,raw,base,peer,udp)
+    if server:
+        proc=pid() if active(WW) else '0'
+        conflicts=[r[4] for r in rows('ltu') if len(r)>5 and port(r[4]) in set(map(str,a))
+                   and (r[0]=='tcp' or udp=='y') and 'pid='+proc+',' not in ' '.join(r)]
+        if conflicts:
+            print('Already in use:',conflicts)
+            if not yn('Continue anyway?'):return
+    src=LIVE if LIVE.is_symlink() else ROOT
+    reuse=os.access(src/'Waterwall',os.X_OK) and not yn('Core already exists ('+version()+'). Re-download latest?')
+    if reuse:c['version']=version()
+    install(c,reuse)
+    print('================ Summary ================')
+    show(c)
+    print('Service: running')
+    if server:print('Now run this script on the Kharej server and choose Install Client with the same values.')
+    else:print('Your service must listen on 127.0.0.1 (or 0.0.0.0) on ports:',a)
+def optimize():
+    clear();print('=== Optimize Existing Tunnel ===')
+    if not existing():print('No tunnel installed.');return
+    if LIVE.is_symlink():
+        old=readstate()
+        c=configured(old['role'],old['mode'],','.join(map(str,old['ports'])),old['base'],old['peer'],'y' if old['udp'] else 'n',old)
+    else:
+        o=legacy()
+        require(o.get('ROLE') in ('server','client') and o.get('UDP') in ('0','1'),'Invalid saved state')
+        c=configured('iran' if o['ROLE']=='server' else 'foreign',o['MODE'],o['PORTS'],o['BASE'],o.get('PEER',''),'y' if o['UDP']=='1' else 'n')
+        c['version']=version()
+    install(c,True)
+    show(c)
+    print('Tunnel restarted with optimized settings. Run this option on BOTH servers.')
+def show_status():
+    clear();print('=== Tunnel Status ===')
+    if not existing():print('No tunnel installed.');return
+    if LIVE.is_symlink():status()
+    else:
+        o=legacy()
+        for key in ('ROLE','MODE','PORTS','UDP','IPV6','BASE','PEER','INSTALLED'):print(key,o.get(key,''))
+        print('Core',version(),'Service',active(WW))
+        run('journalctl','-u',WW,'-n','15','--no-pager',check=False)
+    print('Listening sockets (Waterwall):')
+    proc=pid()
+    for r in rows('ltu'):
+        if 'pid='+proc+',' in ' '.join(r):print(' '.join(r))
+    print('Established tunnel connections:',sum('pid='+proc+',' in ' '.join(r) and 'ESTAB' in r for r in rows('t')))
+    print('  r) Restart service   l) Live log   Enter) Back')
+    key=input('> ').strip().lower()
+    if key=='r':
+        ctl('restart',*([WW,WD] if LIVE.is_symlink() else [WW]))
+        print('Restarted.')
+    if key=='l':
+        try:sp.run(['journalctl','-u',WW,'-u',WD,'-f'])
+        except KeyboardInterrupt:pass
+def uninstall():
+    clear();print('=== Remove & Uninstall Tunnel ===')
+    if not existing() and not (UNITS/WW).is_file():print('Nothing to remove.');return
+    if not yn('This stops the tunnel and deletes '+str(ROOT)+' and the service. Continue?'):return
+    if LIVE.is_symlink():remove()
+    elif (UNITS/WW).exists():
+        require(b'/etc/waterwall/Waterwall' in (UNITS/WW).read_bytes(),'Unexpected service')
+        ctl('disable','--now',WW);(UNITS/WW).unlink();ctl('daemon-reload')
+    require(ROOT==P('/etc/waterwall') and not ROOT.is_symlink(),'Unsafe directory')
+    shutil.rmtree(ROOT)
+    for path in ('/etc/sysctl.d/99-waterwall.conf','/etc/modules-load.d/waterwall-bbr.conf'):
+        P(path).unlink(missing_ok=True)
+    print('Tunnel removed and WaterWall uninstalled.')
+def main_menu():
+    while True:
+        clear()
+        st='not installed' if not existing() else ('running' if active(WW) else 'stopped')
+        cyan,bold,end=('\033[0;36m','\033[1m','\033[0m') if sys.stdout.isatty() else ('','','')
+        if end:st={'running':'\033[0;32m','stopped':'\033[1;33m','not installed':'\033[0;31m'}[st]+st+end
+        print(cyan+'╔══════════════════════════════════════════╗'+end)
+        print(cyan+'║'+end+bold+'        WaterWall Tunnel Manager          '+end+cyan+'║'+end)
+        print(cyan+'╚══════════════════════════════════════════╝'+end)
+        print('  Tunnel: '+st+'\n')
+        print('  1) Install Server  (Iran)')
+        print('  2) Install Client  (Kharej)')
+        print('  3) Status')
+        print('  4) Remove & Uninstall Tunnel')
+        print('  5) Optimize Existing Tunnel (speed fix, no reinstall)')
+        print('  0) Exit\n')
+        op=input('Select an option: ').strip()
+        try:
+            if op=='0':return
+            if op=='1':configure('iran')
+            elif op=='2':configure('foreign')
+            elif op=='3':show_status();continue
+            elif op=='4':
+                uninstall()
+
+            elif op=='5':optimize()
+            else:print('Invalid option');time.sleep(1);continue
+        except (ValueError,OSError,KeyError,sp.SubprocessError,zipfile.BadZipFile) as e:print('Error:',e)
+        input('\nPress Enter to continue...')
 def readstate():return json.loads((LIVE/'state.json').read_text())
 def write(p,b):
     with tempfile.NamedTemporaryFile(dir=p.parent,delete=False) as tmp:
@@ -339,14 +542,15 @@ def check_binds(c):
         except OSError as e:
             raise ValueError(f'Cannot bind {proto} {addr} port {p}: {e}') from e
 def install(c,reuse=False):
-    files=build(c);show(c)
+    prepare_dirs()
+    files=build(c)
     if c['role']=='foreign':
         for k in ('tcp','udp'):
             if k=='udp' and not c['udp']:continue
             local={int(port(r[4])) for r in rows('ltu') if r[0]==k and port(r[4]).isdigit()}
             absent=set(c['ports'])-local
             if absent:print('Backend not currently listening',k,sorted(absent))
-    require(ask('Apply and restart? type YES')=='YES','Cancelled')
+
     previous=LIVE.resolve() if LIVE.is_symlink() else None
     units=[WW,WD]
     before={}
@@ -362,9 +566,12 @@ def install(c,reuse=False):
     try:
         (stage/'libs').mkdir()
         if reuse:
-            shutil.copy2(LIVE/'Waterwall',stage/'Waterwall')
-            shutil.copytree(LIVE/'libs',stage/'libs',dirs_exist_ok=True)
-        else:core(stage)
+            src=LIVE if previous else ROOT
+            shutil.copy2(src/'Waterwall',stage/'Waterwall')
+            if (src/'libs').is_dir():shutil.copytree(src/'libs',stage/'libs',dirs_exist_ok=True)
+            (stage/'VERSION').write_text(c['version'])
+        else:
+            core(stage);c['version']=(stage/'VERSION').read_text().strip()
         for k,v in files.items():(stage/k).write_text(json.dumps(v,indent=2))
         c['installed']=datetime.datetime.now().astimezone().isoformat()
         (stage/'state.json').write_text(json.dumps(c))
@@ -387,6 +594,8 @@ def install(c,reuse=False):
             ctl('daemon-reload');ctl('enable',*units)
             for u in units:ctl('start',u)
             first=pid();watchpid=pid(WD);time.sleep(3)
+            deadline=time.monotonic()+12
+            while first!='0' and first==pid() and missing(c) and time.monotonic()<deadline:time.sleep(.4)
             require(active(WW) and first==pid() and first!='0' and not missing(c),'Core failed or missing listeners')
             require(active(WD) and watchpid!='0' and watchpid==pid(WD),'Watchdog failed')
             if c['role']=='foreign':require(probe(c['probe']),'Local echo failed')
@@ -403,6 +612,11 @@ def install(c,reuse=False):
                 if was:ctl('start',u)
             raise
         print('Local startup passed. Configure both hosts and check status.')
+        firewall(c)
+        if previous and previous.parent==HOME and previous.name.startswith('release-'):
+            for old in HOME.glob('release-*'):
+                if old not in (previous,stage) and old.is_dir() and not old.is_symlink():
+                    shutil.rmtree(old,ignore_errors=True)
     finally:
         if LIVE.resolve()!=stage:shutil.rmtree(stage,ignore_errors=True)
 def status():
@@ -415,13 +629,13 @@ def status():
     run('journalctl','--no-pager','-u',WW,'-u',WD,'-n','16',check=False)
 def remove():
     require(LIVE.is_symlink() and LIVE.resolve().parent==HOME,'No managed installation')
-    require(ask('Remove managed releases and services? type REMOVE')=='REMOVE','Cancelled')
+
     for u in (WD,WW):
         require(str(LIVE) in (UNITS/u).read_text(),'Unexpected unit '+u)
     for u in (WD,WW):
         ctl('disable','--now',u);(UNITS/u).unlink()
     ctl('daemon-reload');shutil.rmtree(HOME)
-    print('Removed. Legacy files, logs, sysctl and firewall rules preserved.')
+    print('Managed units removed. Firewall rules are unchanged.')
 def tests():
     n=0
     for role in ('iran','foreign'):
@@ -475,37 +689,13 @@ def main():
     require(os.geteuid()==0,'Use sudo bash install.sh')
     if arg=='watch':watch(readstate());return
     require(P('/run/systemd/system').is_dir() and shutil.which('systemctl'),'systemd is not running on this host')
-    require(shutil.which('ss'),'Missing ss. Install iproute2 first.')
+    dependency('ss','iproute2','iproute')
     require(os.access('/usr/bin/python3',os.X_OK),'Missing /usr/bin/python3 for watchdog')
     os.umask(0o022)
-    prepare_dirs()
     lock=P('/run/waterwall-manager.lock').open('a')
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    while True:
-        print('\n1 Iran   2 Foreign   3 Status   4 Uninstall   5 Tune/migrate\n6 Restart   7 Live logs   8 Stop   0 Exit')
-        op=ask('Select','0')
-        try:
-            if op=='0':return
-            if op in ('1','2'):install(configure('iran' if op=='1' else 'foreign',{}))
-            elif op=='5':
-                if LIVE.is_symlink():
-                    c=readstate()
-                    c['workers']=number(ask('Workers',c['workers']),32)
-                    c['spare']=number(ask('Spare links',c['spare']),64)
-                    install(c,True)
-                else:
-                    old=legacy();require(old.get('ROLE') in ('server','client'),'No legacy state')
-                    install(configure('iran' if old['ROLE']=='server' else 'foreign',old))
-            elif op=='4':remove();return
-            elif op=='7':
-                try:sp.run(['journalctl','-fu',WW,'-u',WD])
-                except KeyboardInterrupt:pass
-            elif op in ('3','6','8'):
-                require(LIVE.is_symlink(),'Migrate legacy installation with option 5 first')
-                if op=='3':status()
-                elif op=='6':ctl('restart',WW,WD)
-                else:ctl('stop',WD,WW)
-        except (ValueError,OSError,sp.SubprocessError,zipfile.BadZipFile) as e:print('Error',e)
+    if ROOT.exists() or ROOT.is_symlink():prepare_dirs()
+    main_menu()
 if __name__=='__main__':
     try:main()
     except (KeyboardInterrupt,EOFError):sys.exit(130)
