@@ -552,7 +552,7 @@ carrier_udp_mtus() { # sets UDP_CARRIER_MTU and QUIC_CARRIER_MTU safely inside l
   UDP_CARRIER_MTU=1380
   QUIC_CARRIER_MTU=1350
   if [[ ${LINK_MODE:-default} == gre ]]; then
-    local gmtu=${GRE_MTU:-1420}
+    local gmtu=${GRE_MTU:-1436}
     UDP_CARRIER_MTU=$(( gmtu - 80 )); (( UDP_CARRIER_MTU < 604 )) && UDP_CARRIER_MTU=604
     QUIC_CARRIER_MTU=$(( gmtu - 120 )); (( QUIC_CARRIER_MTU < 1200 )) && QUIC_CARRIER_MTU=1200
   fi
@@ -657,7 +657,7 @@ write_core_json() {
   [[ $transport_mode == halfduplex || $transport_mode == halfduplex-quic ]] && splice_val=false
   workers_val=${workers_override:-${WORKERS:-0}}
   [[ ${IPV6:-1} == 0 ]] && dns_strat="only-ipv4"
-  core_mtu=${CORE_MTU:-$( [[ ${LINK_MODE:-default} == gre ]] && echo "${GRE_MTU:-1420}" || echo 1500 )}
+  core_mtu=${CORE_MTU:-$( [[ ${LINK_MODE:-default} == gre ]] && echo "${GRE_MTU:-1436}" || echo 1500 )}
   for f in "${files[@]}"; do list+="\"$f\","; done
   list=${list%,}
   cat > "$WW_DIR/core.json" <<EOF
@@ -1564,7 +1564,7 @@ generate_configs() {
       TUNNEL_LISTEN_ADDR=${GRE_CLIENT_IP:-10.10.10.2}
       peer_tunnel=${GRE_SERVER_IP:-10.10.10.1}
     fi
-    CORE_MTU=${GRE_MTU:-1420}
+    CORE_MTU=${GRE_MTU:-1436}
   else
     TUNNEL_LISTEN_ADDR=$LISTEN_ADDR
     CORE_MTU=1500
@@ -1650,7 +1650,11 @@ detect_gre_local_ip() {
       [[ -n $dev ]] && ip_found=$(ip -6 -o addr show dev "$dev" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)
     fi
   else
-    ip_found=$(ip -4 -o route get "$remote" 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -n1)
+    ip_found=$(ip -4 -o route get "$remote" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1)
+    if [[ -z $ip_found ]]; then
+      # Fallback matching vatanhost Hetzner/cloud primary interface detection
+      ip_found=$(ip -4 route get 8.8.8.8 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1)
+    fi
     if [[ -z $ip_found ]]; then
       dev=$(ip -4 -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
       [[ -n $dev ]] && ip_found=$(ip -4 -o addr show dev "$dev" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)
@@ -1678,7 +1682,7 @@ remove_gre_tunnel() {
     firewall-cmd --permanent --zone=trusted --remove-interface="$iface" >/dev/null 2>&1 || true
     firewall-cmd --reload >/dev/null 2>&1 || true
   fi
-  rm -f "$GRE_SERVICE_FILE" "$WW_DIR/gre-up.sh" "$WW_DIR/gre-down.sh" /etc/modules-load.d/waterwall-gre.conf /etc/sysctl.d/99-waterwall-gre.conf
+  rm -f "$GRE_SERVICE_FILE" "$WW_DIR/gre-up.sh" "$WW_DIR/gre-down.sh" "$WW_DIR/gre.conf" /etc/modules-load.d/waterwall-gre.conf /etc/sysctl.d/99-waterwall-gre.conf
   systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
@@ -1731,7 +1735,7 @@ setup_gre_tunnel() { # role
   local local_u=${GRE_LOCAL_IP:-}
   local remote_u=${PEER:-}
   local vip; vip=$(gre_vip_for_role "$role")
-  local gmtu=${GRE_MTU:-1420}
+  local gmtu=${GRE_MTU:-1436}
   local had_active=0
   systemctl is-active --quiet "$GRE_SERVICE_NAME" 2>/dev/null && had_active=1
 
@@ -1744,7 +1748,7 @@ setup_gre_tunnel() { # role
 
   if command -v ip >/dev/null 2>&1; then
     if ! ip -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$local_u"; then
-      warn "Local GRE IP '$local_u' is not assigned to any interface on this server. If behind 1:1 NAT (e.g. cloud VM), use the NIC private IP (not the public IP) or GRE will not pass packets."
+      warn "Local GRE IP '$local_u' is not assigned to any interface on this server. If behind 1:1 NAT (e.g. Hetzner/Cloud), use the primary NIC IP."
     fi
   fi
 
@@ -1759,7 +1763,7 @@ setup_gre_tunnel() { # role
     ufw_out_chain="ufw6-before-output"
     modprobe ip6_gre >/dev/null 2>&1 || true
     modinfo ip6_gre >/dev/null 2>&1 && load_mods+=("ip6_gre")
-    if [[ ${GRE_MTU:-1420} == 1420 ]]; then
+    if [[ ${GRE_MTU:-1436} == 1436 || ${GRE_MTU:-1436} == 1420 ]]; then
       gmtu=1400
       GRE_MTU=1400
     fi
@@ -1778,84 +1782,88 @@ setup_gre_tunnel() { # role
   fi
 
   mkdir -p "$WW_DIR"
+  # Persist GRE endpoints just like vatanhost gre.conf (read by gre-up.sh on boot).
+  cat > "$WW_DIR/gre.conf" <<EOF
+ROLE=$(printf '%q' "$role")
+IFACE=$(printf '%q' "$iface")
+MODE=$(printf '%q' "$gre_mode")
+LOCAL_IP=$(printf '%q' "$local_u")
+REMOTE_IP=$(printf '%q' "$remote_u")
+DETECTED_LOCAL_IP=$(printf '%q' "$local_u")
+VIP_CIDR=$(printf '%q' "${vip}/30")
+GRE_MTU=$(printf '%q' "$gmtu")
+IPT_BIN=$(printf '%q' "$ipt_bin")
+UFW_IN=$(printf '%q' "$ufw_in_chain")
+UFW_OUT=$(printf '%q' "$ufw_out_chain")
+EOF
+  chmod 600 "$WW_DIR/gre.conf"
+
   cat > "$WW_DIR/gre-up.sh" <<EOF
 #!/usr/bin/env bash
 set -u
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-IFACE="$iface"
-MODE="$gre_mode"
-LOCAL_IP="$local_u"
-REMOTE_IP="$remote_u"
-VIP_CIDR="${vip}/30"
-GRE_MTU="$gmtu"
-IPT_BIN="$ipt_bin"
-UFW_IN="$ufw_in_chain"
-UFW_OUT="$ufw_out_chain"
+GRE_CONF_FILE="$WW_DIR/gre.conf"
+[[ -f "\$GRE_CONF_FILE" ]] || exit 0
+# shellcheck disable=SC1090
+source "\$GRE_CONF_FILE"
 FW_ONLY=0
 [[ "\${1:-}" == "--fw-only" ]] && FW_ONLY=1
 
 apply_gre_firewall() {
-  # Load GRE conntrack helper if present as a module (prevents ctstate INVALID drops).
   modprobe nf_conntrack_proto_gre >/dev/null 2>&1 || true
 
-  # Inner tunnel traffic is IPv4 (10.10.10.0/30) even when outer underlay is ip6gre.
+  # vatanhost GRE firewall & MSS clamping (no -s peer restriction so NAT/multi-IP peers pass)
   if command -v iptables >/dev/null 2>&1; then
-    iptables -t mangle -C POSTROUTING -o "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null \\
-      || iptables -t mangle -I POSTROUTING 1 -o "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+    iptables -C INPUT -p gre -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p gre -j ACCEPT 2>/dev/null || true
+    iptables -C OUTPUT -p gre -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -p gre -j ACCEPT 2>/dev/null || true
+    iptables -C INPUT -i "\$IFACE" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i "\$IFACE" -j ACCEPT 2>/dev/null || true
+    iptables -C OUTPUT -o "\$IFACE" -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -o "\$IFACE" -j ACCEPT 2>/dev/null || true
 
     if iptables -L ufw-before-input -n >/dev/null 2>&1; then
-      iptables -C ufw-before-input -i "\$IFACE" -j ACCEPT 2>/dev/null \\
-        || iptables -I ufw-before-input 1 -i "\$IFACE" -j ACCEPT 2>/dev/null || true
-    elif iptables -L INPUT -n >/dev/null 2>&1; then
-      iptables -C INPUT -i "\$IFACE" -j ACCEPT 2>/dev/null \\
-        || iptables -I INPUT 1 -i "\$IFACE" -j ACCEPT 2>/dev/null || true
+      iptables -C ufw-before-input -p gre -j ACCEPT 2>/dev/null || iptables -I ufw-before-input 1 -p gre -j ACCEPT 2>/dev/null || true
+      iptables -C ufw-before-input -i "\$IFACE" -j ACCEPT 2>/dev/null || iptables -I ufw-before-input 1 -i "\$IFACE" -j ACCEPT 2>/dev/null || true
     fi
     if iptables -L ufw-before-output -n >/dev/null 2>&1; then
-      iptables -C ufw-before-output -o "\$IFACE" -j ACCEPT 2>/dev/null \\
-        || iptables -I ufw-before-output 1 -o "\$IFACE" -j ACCEPT 2>/dev/null || true
-    elif iptables -L OUTPUT -n >/dev/null 2>&1; then
-      iptables -C OUTPUT -o "\$IFACE" -j ACCEPT 2>/dev/null \\
-        || iptables -I OUTPUT 1 -o "\$IFACE" -j ACCEPT 2>/dev/null || true
+      iptables -C ufw-before-output -p gre -j ACCEPT 2>/dev/null || iptables -I ufw-before-output 1 -p gre -j ACCEPT 2>/dev/null || true
+      iptables -C ufw-before-output -o "\$IFACE" -j ACCEPT 2>/dev/null || iptables -I ufw-before-output 1 -o "\$IFACE" -j ACCEPT 2>/dev/null || true
     fi
+
+    # Clamp MSS on FORWARD (vatanhost) and POSTROUTING -o IFACE (local WaterWall sockets)
+    iptables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null \\
+      || iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+    iptables -t mangle -C POSTROUTING -o "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null \\
+      || iptables -t mangle -I POSTROUTING 1 -o "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
   fi
 
-  # Outer GRE (IP Protocol 47) rules matched to outer IP family (iptables or ip6tables).
-  if command -v "\$IPT_BIN" >/dev/null 2>&1; then
+  # Outer ip6gre (IPv6 Next Header 47) rules
+  if [[ \$MODE == ip6gre ]] && command -v "\$IPT_BIN" >/dev/null 2>&1; then
+    "\$IPT_BIN" -C INPUT -p 47 -j ACCEPT 2>/dev/null || "\$IPT_BIN" -I INPUT 1 -p 47 -j ACCEPT 2>/dev/null || true
+    "\$IPT_BIN" -C OUTPUT -p 47 -j ACCEPT 2>/dev/null || "\$IPT_BIN" -I OUTPUT 1 -p 47 -j ACCEPT 2>/dev/null || true
     if "\$IPT_BIN" -L "\$UFW_IN" -n >/dev/null 2>&1; then
-      "\$IPT_BIN" -C "\$UFW_IN" -p 47 -s "\$REMOTE_IP" -j ACCEPT 2>/dev/null \\
-        || "\$IPT_BIN" -I "\$UFW_IN" 1 -p 47 -s "\$REMOTE_IP" -j ACCEPT 2>/dev/null || true
-    elif "\$IPT_BIN" -L INPUT -n >/dev/null 2>&1; then
-      "\$IPT_BIN" -C INPUT -p 47 -s "\$REMOTE_IP" -j ACCEPT 2>/dev/null \\
-        || "\$IPT_BIN" -I INPUT 1 -p 47 -s "\$REMOTE_IP" -j ACCEPT 2>/dev/null || true
+      "\$IPT_BIN" -C "\$UFW_IN" -p 47 -j ACCEPT 2>/dev/null || "\$IPT_BIN" -I "\$UFW_IN" 1 -p 47 -j ACCEPT 2>/dev/null || true
     fi
     if "\$IPT_BIN" -L "\$UFW_OUT" -n >/dev/null 2>&1; then
-      "\$IPT_BIN" -C "\$UFW_OUT" -p 47 -d "\$REMOTE_IP" -j ACCEPT 2>/dev/null \\
-        || "\$IPT_BIN" -I "\$UFW_OUT" 1 -p 47 -d "\$REMOTE_IP" -j ACCEPT 2>/dev/null || true
-    elif "\$IPT_BIN" -L OUTPUT -n >/dev/null 2>&1; then
-      "\$IPT_BIN" -C OUTPUT -p 47 -d "\$REMOTE_IP" -j ACCEPT 2>/dev/null \\
-        || "\$IPT_BIN" -I OUTPUT 1 -p 47 -d "\$REMOTE_IP" -j ACCEPT 2>/dev/null || true
+      "\$IPT_BIN" -C "\$UFW_OUT" -p 47 -j ACCEPT 2>/dev/null || "\$IPT_BIN" -I "\$UFW_OUT" 1 -p 47 -j ACCEPT 2>/dev/null || true
     fi
   fi
 
-  # Pure nftables (inet filter) fallback for Debian 12+/Ubuntu 24.04 servers without ufw/firewalld.
+  # Pure nftables (inet filter) fallback for Debian 12+/Ubuntu 24.04 servers without ufw/firewalld
   if command -v nft >/dev/null 2>&1; then
-    local nft_tag="ww-gre-\${IFACE}" nft_in_proto nft_out_proto
+    local nft_tag="ww-gre-\${IFACE}" nft_proto
     if [[ \$MODE == ip6gre ]]; then
-      nft_in_proto="ip6 saddr \${REMOTE_IP} meta l4proto gre"
-      nft_out_proto="ip6 daddr \${REMOTE_IP} meta l4proto gre"
+      nft_proto="meta l4proto gre"
     else
-      nft_in_proto="ip saddr \${REMOTE_IP} ip protocol gre"
-      nft_out_proto="ip daddr \${REMOTE_IP} ip protocol gre"
+      nft_proto="ip protocol gre"
     fi
     if nft list chain inet filter input >/dev/null 2>&1; then
       nft list chain inet filter input 2>/dev/null | grep -Fq "\${nft_tag}-in-p47" \\
-        || nft insert rule inet filter input \$nft_in_proto accept comment "\${nft_tag}-in-p47" >/dev/null 2>&1 || true
+        || nft insert rule inet filter input \$nft_proto accept comment "\${nft_tag}-in-p47" >/dev/null 2>&1 || true
       nft list chain inet filter input 2>/dev/null | grep -Fq "\${nft_tag}-in-if" \\
         || nft insert rule inet filter input iifname "\$IFACE" accept comment "\${nft_tag}-in-if" >/dev/null 2>&1 || true
     fi
     if nft list chain inet filter output >/dev/null 2>&1; then
       nft list chain inet filter output 2>/dev/null | grep -Fq "\${nft_tag}-out-p47" \\
-        || nft insert rule inet filter output \$nft_out_proto accept comment "\${nft_tag}-out-p47" >/dev/null 2>&1 || true
+        || nft insert rule inet filter output \$nft_proto accept comment "\${nft_tag}-out-p47" >/dev/null 2>&1 || true
       nft list chain inet filter output 2>/dev/null | grep -Fq "\${nft_tag}-out-if" \\
         || nft insert rule inet filter output oifname "\$IFACE" accept comment "\${nft_tag}-out-if" >/dev/null 2>&1 || true
     fi
@@ -1867,11 +1875,12 @@ if (( FW_ONLY )); then
   exit 0
 fi
 
+# Exact vatanhost GRE kernel setup (adapted for 10.10.10.1/30 <-> 10.10.10.2/30 WaterWall IPs)
 if [[ \$MODE == ip6gre ]]; then
-  modprobe ip6_gre >/dev/null 2>&1 || true
+  modprobe ip6_gre 2>/dev/null || true
 else
-  modprobe gre >/dev/null 2>&1 || true
-  modprobe ip_gre >/dev/null 2>&1 || true
+  modprobe gre 2>/dev/null || true
+  modprobe ip_gre 2>/dev/null || true
 fi
 
 for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -1879,40 +1888,35 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
   sleep 1
 done
 
-ip link set dev "\$IFACE" down 2>/dev/null || true
+ip link set "\$IFACE" down 2>/dev/null || true
 ip tunnel del "\$IFACE" 2>/dev/null || true
 ip -6 tunnel del "\$IFACE" 2>/dev/null || true
 
-# Check for another existing tunnel using the exact same local/remote endpoint pair (causes File exists).
+sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null 2>&1 || true
+
+apply_gre_firewall
+
+LOCAL_BIND="\${DETECTED_LOCAL_IP:-\$LOCAL_IP}"
 if [[ \$MODE == ip6gre ]]; then
-  CONFLICT=\$(ip -6 tunnel show 2>/dev/null | grep -F "remote \$REMOTE_IP" | grep -F "local \$LOCAL_IP" | head -n1 || true)
-  if ! ip -6 tunnel add "\$IFACE" mode ip6gre local "\$LOCAL_IP" remote "\$REMOTE_IP" hoplimit 255; then
+  CONFLICT=\$(ip -6 tunnel show 2>/dev/null | grep -F "remote \$REMOTE_IP" | grep -F "local \$LOCAL_BIND" | head -n1 || true)
+  if ! ip -6 tunnel add "\$IFACE" mode ip6gre local "\$LOCAL_BIND" remote "\$REMOTE_IP" ttl 64; then
     [[ -n \$CONFLICT ]] && echo "Conflicting IPv6 tunnel already exists: \$CONFLICT" >&2
     exit 1
   fi
 else
-  CONFLICT=\$(ip tunnel show 2>/dev/null | grep -F "remote \$REMOTE_IP" | grep -F "local \$LOCAL_IP" | head -n1 || true)
-  if ! ip tunnel add "\$IFACE" mode gre local "\$LOCAL_IP" remote "\$REMOTE_IP" ttl 255 nopmtudisc; then
-    if ! ip tunnel add "\$IFACE" mode gre local "\$LOCAL_IP" remote "\$REMOTE_IP" ttl 255; then
-      [[ -n \$CONFLICT ]] && echo "Conflicting IPv4 tunnel already exists: \$CONFLICT" >&2
-      exit 1
-    fi
+  CONFLICT=\$(ip tunnel show 2>/dev/null | grep -F "remote \$REMOTE_IP" | grep -F "local \$LOCAL_BIND" | head -n1 || true)
+  if ! ip tunnel add "\$IFACE" mode gre local "\$LOCAL_BIND" remote "\$REMOTE_IP" ttl 64; then
+    [[ -n \$CONFLICT ]] && echo "Conflicting IPv4 tunnel already exists: \$CONFLICT" >&2
+    exit 1
   fi
 fi
 
-ip addr replace "\$VIP_CIDR" dev "\$IFACE" || exit 1
-ip link set dev "\$IFACE" mtu "\$GRE_MTU" txqueuelen 4096 up || exit 1
-
-# Effective Linux rp_filter is max(all, iface); keep all=0 so ww-gre0 truly disables rp_filter.
-sysctl -w "net.ipv4.conf.all.rp_filter=0" "net.ipv4.conf.\${IFACE}.rp_filter=0" "net.ipv4.conf.\${IFACE}.accept_local=0" "net.ipv4.conf.\${IFACE}.send_redirects=0" >/dev/null 2>&1 || true
-UNDERLAY_DEV=\$(ip -o route get "\$REMOTE_IP" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if(\$i=="dev"){print \$(i+1); exit}}')
-if [[ -n \$UNDERLAY_DEV && -r "/proc/sys/net/ipv4/conf/\${UNDERLAY_DEV}/rp_filter" ]]; then
-  if [[ \$(cat "/proc/sys/net/ipv4/conf/\${UNDERLAY_DEV}/rp_filter" 2>/dev/null) == 1 ]]; then
-    sysctl -w "net.ipv4.conf.\${UNDERLAY_DEV}.rp_filter=2" >/dev/null 2>&1 || true
-  fi
-fi
-
-apply_gre_firewall
+ip link set "\$IFACE" up || exit 1
+ip addr add "\$VIP_CIDR" dev "\$IFACE" || exit 1
+ip link set dev "\$IFACE" mtu "\$GRE_MTU" || exit 1
+sysctl -w "net.ipv4.conf.\${IFACE}.rp_filter=0" >/dev/null 2>&1 || true
 EOF
   chmod 700 "$WW_DIR/gre-up.sh"
 
@@ -1925,13 +1929,23 @@ IPT_BIN="$ipt_bin"
 UFW_IN="$ufw_in_chain"
 UFW_OUT="$ufw_out_chain"
 if command -v iptables >/dev/null 2>&1; then
+  iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
   iptables -t mangle -D POSTROUTING -o "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+  iptables -D ufw-before-input -p gre -j ACCEPT 2>/dev/null || true
+  iptables -D ufw-before-output -p gre -j ACCEPT 2>/dev/null || true
   iptables -D ufw-before-input -i "\$IFACE" -j ACCEPT 2>/dev/null || true
   iptables -D ufw-before-output -o "\$IFACE" -j ACCEPT 2>/dev/null || true
+  iptables -D INPUT -p gre -j ACCEPT 2>/dev/null || true
+  iptables -D OUTPUT -p gre -j ACCEPT 2>/dev/null || true
   iptables -D INPUT -i "\$IFACE" -j ACCEPT 2>/dev/null || true
   iptables -D OUTPUT -o "\$IFACE" -j ACCEPT 2>/dev/null || true
 fi
 if command -v "\$IPT_BIN" >/dev/null 2>&1; then
+  "\$IPT_BIN" -D "\$UFW_IN" -p 47 -j ACCEPT 2>/dev/null || true
+  "\$IPT_BIN" -D "\$UFW_OUT" -p 47 -j ACCEPT 2>/dev/null || true
+  "\$IPT_BIN" -D INPUT -p 47 -j ACCEPT 2>/dev/null || true
+  "\$IPT_BIN" -D OUTPUT -p 47 -j ACCEPT 2>/dev/null || true
+  # Legacy cleanup from older versions
   "\$IPT_BIN" -D "\$UFW_IN" -p 47 -s "\$REMOTE_IP" -j ACCEPT 2>/dev/null || true
   "\$IPT_BIN" -D "\$UFW_OUT" -p 47 -d "\$REMOTE_IP" -j ACCEPT 2>/dev/null || true
   "\$IPT_BIN" -D INPUT -p 47 -s "\$REMOTE_IP" -j ACCEPT 2>/dev/null || true
@@ -1955,11 +1969,11 @@ EOF
   chmod 700 "$WW_DIR/gre-down.sh"
 
   cat > /etc/sysctl.d/99-waterwall-gre.conf <<EOF
-# ---- WaterWall GRE anti-drop & virtual IP tuning ----
+# ---- WaterWall GRE (vatanhost algorithm) ----
 net.ipv4.ip_forward = 1
 net.ipv4.ip_nonlocal_bind = 1
 net.ipv4.conf.all.rp_filter = 0
-net.ipv4.conf.default.rp_filter = 2
+net.ipv4.conf.default.rp_filter = 0
 net.ipv4.conf.${iface}.rp_filter = 0
 net.ipv4.conf.${iface}.send_redirects = 0
 EOF
@@ -1983,14 +1997,14 @@ EOF
   systemctl daemon-reload
   systemctl enable "$GRE_SERVICE_NAME" >/dev/null 2>&1 || true
   if systemctl restart "$GRE_SERVICE_NAME"; then
-    sysctl -w "net.ipv4.conf.all.rp_filter=0" "net.ipv4.conf.${iface}.rp_filter=0" "net.ipv4.conf.${iface}.send_redirects=0" >/dev/null 2>&1 || true
-    ok "GRE tunnel active: $iface ($vip/30 <-> $(gre_remote_vip_for_role "$role"), MTU $gmtu)"
+    sysctl -w "net.ipv4.conf.all.rp_filter=0" "net.ipv4.conf.default.rp_filter=0" "net.ipv4.conf.${iface}.rp_filter=0" >/dev/null 2>&1 || true
+    ok "GRE tunnel active: $iface ($vip/30 <-> $(gre_remote_vip_for_role "$role"), MTU $gmtu, ttl 64)"
   else
     err "Failed to start $GRE_SERVICE_NAME (check kernel ip_gre support, LXC/OpenVZ limits, conflicting tunnel, or local IP '$local_u')."
     journalctl -u "$GRE_SERVICE_NAME" -n 20 --no-pager >&2 2>/dev/null || true
     if (( ! had_active )); then
       systemctl disable "$GRE_SERVICE_NAME" >/dev/null 2>&1 || true
-      rm -f "$GRE_SERVICE_FILE" "$WW_DIR/gre-up.sh" "$WW_DIR/gre-down.sh" "$mods_file" /etc/sysctl.d/99-waterwall-gre.conf
+      rm -f "$GRE_SERVICE_FILE" "$WW_DIR/gre-up.sh" "$WW_DIR/gre-down.sh" "$WW_DIR/gre.conf" "$mods_file" /etc/sysctl.d/99-waterwall-gre.conf
       systemctl daemon-reload >/dev/null 2>&1 || true
     fi
     return 1
@@ -2423,7 +2437,7 @@ bench_write_responder_configs() { # bench_dir bench_base sink_port peer_ip proto
     CORE_MTU=1500
   else
     LINK_MODE=gre
-    CORE_MTU=${GRE_MTU:-1420}
+    CORE_MTU=${GRE_MTU:-1436}
   fi
   local wl; wl=$(whitelist_json "$peer" "$TUNNEL_LISTEN_ADDR")
   local files=() k=0 tr tp udn target mid_nodes carrier_nodes
@@ -2500,7 +2514,7 @@ bench_write_initiator_config() { # dir tr peer tp udn local_port
   if ipv6_supported; then IPV6=1; else IPV6=0; fi
   if [[ $peer == 10.10.10.* || $orig_link == gre ]]; then
     LINK_MODE=gre
-    CORE_MTU=${GRE_MTU:-1420}
+    CORE_MTU=${GRE_MTU:-1436}
   else
     LINK_MODE=default
     CORE_MTU=1500
@@ -3411,7 +3425,7 @@ choose_link_mode() { # [default_choice]
     *)         LINK_MODE=default ;;
   esac
   if [[ $LINK_MODE == gre ]]; then
-    info "WaterWall + GRE: Iran=${GRE_SERVER_IP:-10.10.10.1}/30 <-> Kharej=${GRE_CLIENT_IP:-10.10.10.2}/30 (MTU ${GRE_MTU:-1420})"
+    info "WaterWall + GRE: Iran=${GRE_SERVER_IP:-10.10.10.1}/30 <-> Kharej=${GRE_CLIENT_IP:-10.10.10.2}/30 (MTU ${GRE_MTU:-1436})"
   fi
 }
 
@@ -3735,7 +3749,7 @@ save_state() {
     printf 'GRE_LOCAL_IP=%q\n' "${GRE_LOCAL_IP:-}"
     printf 'GRE_SERVER_IP=%q\n' "${GRE_SERVER_IP:-10.10.10.1}"
     printf 'GRE_CLIENT_IP=%q\n' "${GRE_CLIENT_IP:-10.10.10.2}"
-    printf 'GRE_MTU=%q\n' "${GRE_MTU:-1420}"
+    printf 'GRE_MTU=%q\n' "${GRE_MTU:-1436}"
     printf 'TRANSPORT=%q\n' "${TRANSPORT:-tcp}"
     printf 'UDP=%q\n' "$UDP"
     printf 'BASE=%q\n' "$BASE"
@@ -3769,7 +3783,7 @@ load_state() {
   GRE_LOCAL_IP="${GRE_LOCAL_IP:-}"
   GRE_SERVER_IP="${GRE_SERVER_IP:-10.10.10.1}"
   GRE_CLIENT_IP="${GRE_CLIENT_IP:-10.10.10.2}"
-  GRE_MTU="${GRE_MTU:-1420}"
+  GRE_MTU="${GRE_MTU:-1436}"
   MIN_UNUSED="${MIN_UNUSED:-16}"
   WORKERS="${WORKERS:-0}"
   STRIPE_CONNS="${STRIPE_CONNS:-6}"
@@ -3947,7 +3961,7 @@ print_summary() {
   echo -e " Role         : ${GREEN}$role$( [[ $role == server ]] && echo ' (Iran)' || echo ' (Kharej)')${NC}"
   echo -e " Mode         : $MODE"
   if [[ ${LINK_MODE:-default} == gre ]]; then
-    echo -e " Link Layer   : ${CYAN}WaterWall + GRE${NC} (${GRE_IFACE:-ww-gre0}, MTU ${GRE_MTU:-1420})"
+    echo -e " Link Layer   : ${CYAN}WaterWall + GRE${NC} (${GRE_IFACE:-ww-gre0}, MTU ${GRE_MTU:-1436})"
     echo -e " GRE Tunnel   : $(gre_vip_for_role "$role") (local) <-> $(gre_remote_vip_for_role "$role") (peer)"
     echo -e " GRE Underlay : ${GRE_LOCAL_IP:-auto} <-> ${PEER:-}"
   else
@@ -4007,7 +4021,7 @@ show_status() {
   echo " Role      : $ROLE"
   echo " Mode      : $MODE"
   if [[ ${LINK_MODE:-default} == gre ]]; then
-    echo " Link      : WaterWall + GRE (${GRE_IFACE:-ww-gre0}, MTU ${GRE_MTU:-1420})"
+    echo " Link      : WaterWall + GRE (${GRE_IFACE:-ww-gre0}, MTU ${GRE_MTU:-1436})"
     echo " GRE VIPs  : $(gre_vip_for_role "$ROLE") (local) <-> $(gre_remote_vip_for_role "$ROLE") (peer)"
     echo " Underlay  : ${GRE_LOCAL_IP:-auto} <-> ${PEER:-}"
   else
